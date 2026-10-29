@@ -19,25 +19,29 @@ else
   py="python3"
 fi
 
-has_pyinstaller() { "$1" -c 'import PyInstaller' >/dev/null 2>&1; }
+# PyInstaller only bundles what is installed, so a stale .venv (e.g. one made
+# before the PyQt5 -> PyQt6 move) builds "fine" and the binary dies at import.
+# Check the app's runtime deps too, not just the build tool.
+has_deps() { "$1" -c 'import PyInstaller, PyQt6.QtWidgets, psutil' >/dev/null 2>&1; }
 
-# A fresh clone has no .venv, so the first build creates one. Only ever done
-# for the project's own .venv: an interpreter the caller named explicitly is
-# theirs to manage, and we fail loudly instead of installing into it.
-if ! has_pyinstaller "$py"; then
+# A fresh clone has no .venv, so the first build creates one, and a stale one
+# gets requirements.txt re-applied. Only ever done for the project's own
+# .venv: an interpreter the caller named explicitly is theirs to manage, and
+# we fail loudly instead of installing into it.
+if ! has_deps "$py"; then
   if [ "$explicit_python" = 1 ]; then
-    echo "ERROR: PyInstaller is not installed for $py"
+    echo "ERROR: PyInstaller or app dependencies (PyQt6, psutil) are not installed for $py"
     echo "Install it there, or unset PYTHON/VIRTUAL_ENV to let this script build ./.venv."
     exit 1
   fi
   if [ "${NO_BOOTSTRAP:-0}" = 1 ]; then
-    echo "ERROR: PyInstaller is not installed for $py and NO_BOOTSTRAP=1"
+    echo "ERROR: build dependencies missing for $py and NO_BOOTSTRAP=1"
     echo "Set one up with:"
     echo "  python3 -m venv .venv && .venv/bin/pip install -r requirements.txt"
     exit 1
   fi
 
-  echo "PyInstaller not found - bootstrapping ./.venv from requirements.txt"
+  echo "PyInstaller or app dependencies missing - syncing ./.venv with requirements.txt"
   if [ ! -x .venv/bin/python ]; then
     if ! python3 -m venv .venv; then
       echo "ERROR: 'python3 -m venv .venv' failed."
@@ -51,8 +55,8 @@ if ! has_pyinstaller "$py"; then
   .venv/bin/python -m pip install -r requirements.txt
   py=".venv/bin/python"
 
-  if ! has_pyinstaller "$py"; then
-    echo "ERROR: PyInstaller still missing after installing requirements.txt"
+  if ! has_deps "$py"; then
+    echo "ERROR: dependencies still missing after installing requirements.txt"
     exit 1
   fi
 fi
