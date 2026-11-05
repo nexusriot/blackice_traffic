@@ -17,10 +17,16 @@ WARNING: this __not__ a hack tool, just a educational project made just 4fun
 ---
 ## Features
 
+Current release: **0.16.0** — connection lifecycles and process identity history.
+
 - Old‑school **BLACK ICE / cyberpunk** interface  :) 
 - Live RX/TX bandwidth (per interface or total)  
 - **Socket state histogram** — ESTABLISHED / SYN_SENT / TIME_WAIT / CLOSE_WAIT at a glance
 - Event console (connections discovered in real time)  
+- **Monitoring health** on every tab — last successful socket scan, live/stale/error
+  state, and process attribution among observed remote sockets. Updates while the
+  view is frozen; hover for scan errors and permission limitations. Scans become
+  stale after the greater of 10 seconds or twice the scan interval plus 4 seconds.
 - **CONTACTS tab** — sortable/filterable table of remote endpoints, with connection
   state, reverse‑DNS hostname, **RX/TX bytes actually moved**, watchlist flags, a
   right‑click menu and CSV/JSON export
@@ -52,6 +58,14 @@ WARNING: this __not__ a hack tool, just a educational project made just 4fun
   its own habits. Your machine's record, checkable offline; no feed to go stale
 - **Beacon detection** — endpoints contacted on a metronome are reported with their
   measured period and jitter
+- **Connection lifecycles** — tracks individual local/remote socket pairs through
+  first observation, continued activity, and disappearance. Newly observed lifetimes
+  feed beacon detection; persistent sockets and the startup snapshot do not.
+- **Process identity history** — with recording enabled, select **CONNECTION LIFECYCLES**
+  in HISTORY to inspect and export separate lifetimes, PID, executable path, process
+  start time, and local endpoint. Shared remote endpoints retain separate owners;
+  known process start times distinguish reused PIDs. Existing endpoint history is
+  preserved when upgrading. Unavailable process metadata is shown explicitly.
 - **Forward-confirmed reverse DNS** — a PTR name that does not resolve back to the
   address it came from is flagged
 - **Socket-health alerts** — a climbing pile of `CLOSE_WAIT` (a process leaking sockets)
@@ -139,6 +153,11 @@ python3 blackice_traffic.py --json --duration 3600 | jq -c 'select(.listeners_op
 # run until stopped; exit 3 on a watchlist hit, 4 on a port newly open to the world
 python3 blackice_traffic.py --watch --notify --duration 0
 ```
+
+Headless scans exit `2` if socket enumeration fails or a watchlist cannot be
+parsed/read (including a missing explicit `--watchlist` file). No success record
+or export is written for a failed scan. An absent default watchlist is allowed.
+The GUI retains its last valid socket snapshot on scan failure and logs the error.
 
 `--watch` exit codes: `0` nothing flagged, `2` error, `3` watchlist hit, `4` a sensitive
 port became reachable from any interface. An exposure outranks a watchlist hit — a port
@@ -364,11 +383,20 @@ column comes back blank; the status line says what share could not be attributed
 a blank cell reads as *not permitted to know* rather than *no process*.
 
 The behavioural baseline needs history recording on, and judges only programs it has
-at least 20 recorded contacts for. Beacon periods below about 45 seconds are not
-reported at all: a connection that simply stays open is re-seen on the scanner's own
-20-second cycle, which is a perfect rhythm that means nothing, and the two cannot be
-told apart. A reported period is a measurement, not an accusation — a software updater
-polling every ten minutes looks exactly like a beacon.
+at least 20 recorded contacts for. Beacon detection uses newly observed socket lifetimes
+and ignores startup sockets, persistent connections, and uncertain opens after failed
+scans. Periods below 45 seconds remain excluded to avoid short application bursts.
+A reported period is a measurement, not an accusation — an updater can be periodic too.
+
+Lifecycle tracking is sampled, not packet capture: short connections and reconnects
+that reuse the same tuple entirely between scans can be missed. “Closed (observed)”
+means an identity disappeared from a successful scan, not that a TCP FIN was captured.
+History shows the last observation and leaves the end unknown until disappearance is
+observed; stopping the app does not invent close events. Permission changes can split
+an identity, and unavailable start times limit PID-reuse detection. Process paths are
+recorded only while HISTORY is enabled and follow its retention and Forget All controls.
+Headless `--json` records include a `connections` array with full lifecycle snapshots
+and disappearance events; endpoint CSV/JSON exports remain aggregate contact summaries.
 
 Turning on *Show my location* — including restoring it from a saved config — sends
 your public IP to `ifconfig.co` / `ipapi.co`. The app says so in the event log when

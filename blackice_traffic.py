@@ -16,6 +16,7 @@ import sqlite3
 import struct
 import subprocess
 import re
+import uuid
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 import urllib.request
@@ -39,7 +40,7 @@ except Exception:
     HAVE_GEOIP = False
 
 APP_NAME = "BLACK ICE"
-APP_VERSION = "0.15.1"
+APP_VERSION = "0.16.0"
 APP_BUILD = "alpha"
 
 _geoip_reader = None
@@ -307,6 +308,57 @@ class ConnPoint:
     country: str = ""
     host: str = ""
     location: str = ""
+    pid: int = 0
+    executable: str = ""
+    process_started: float = 0.0
+    local_ip: str = ""
+    local_port: int = 0
+    connection_id: str = ""
+    lifecycle: str = ""
+
+
+class ConnectionLifecycleTracker:
+    """Observed socket lifetimes; polling cannot see activity between scans."""
+
+    def __init__(self):
+        self.active = {}
+        self.primed = False
+        self.continuous = True
+
+    def update(self, sockets: List[dict], now: float) -> List[dict]:
+        current, rows = {}, []
+        owners = collections.defaultdict(list)
+        for old in self.active:
+            owners[old[:5]].append(old)
+        for point in sockets:
+            key = tuple(point.get(k) for k in (
+                "proto", "local_ip", "local_port", "ip", "port", "pid",
+                "process_started", "executable"))
+            if key in current:
+                continue
+            previous = self.active.get(key)
+            # A change in visibility is not evidence of a reconnect. Keep a
+            # separate history row, but do not feed uncertain opens to beacons.
+            uncertain_owner = any(
+                any(not old[i] or not key[i] for i in (5, 6))
+                for old in owners[key[:5]]) if previous is None else False
+            row = dict(point)
+            row.update(connection_id=previous["connection_id"] if previous else uuid.uuid4().hex,
+                       first_seen=previous["first_seen"] if previous else now,
+                       last_seen=now, hits=previous["hits"] + 1 if previous else 1,
+                       lifecycle="ongoing" if previous else (
+                           "opened" if self.primed and self.continuous and not uncertain_owner else "existing"),
+                       closed_at=None)
+            current[key] = row
+            rows.append(dict(row))
+        for key, previous in self.active.items():
+            if key not in current:
+                row = dict(previous)
+                row.update(lifecycle="closed", closed_at=now)
+                rows.append(row)
+        self.active = current
+        self.primed = self.continuous = True
+        return rows
 
 
 @dataclass
@@ -406,13 +458,16 @@ class RuleSet:
         return rs
 
     @classmethod
-    def load(cls, path: str) -> "RuleSet":
+    def load(cls, path: str, required: bool = False) -> "RuleSet":
         try:
             with open(path, encoding="utf-8") as f:
                 return cls.parse(f.read())
-        except FileNotFoundError:
-            return cls()
-        except OSError as e:
+        except FileNotFoundError as e:
+            rs = cls()
+            if required:
+                rs.errors = [f"{path}: {e}"]
+            return rs
+        except (OSError, UnicodeError) as e:
             rs = cls()
             rs.errors = [f"{path}: {e}"]
             return rs
@@ -954,11 +1009,10 @@ class BeaconDetector:
     verdict, because a software updater polling every ten minutes looks exactly
     the same and only the user knows which is which.
 
-    One honest limitation, and the reason for MIN_PERIOD: a connection that
-    simply stays open is re-reported by the scanner every ~20 seconds by its
-    own dedupe window, which is a perfect rhythm that means nothing. Periods
-    near or below that floor cannot be told apart from a connection that was
-    never gone, so they are not reported at all."""
+    Only newly observed sockets feed the detector; persistent sockets and
+    the initial snapshot are excluded. Connections shorter than the polling
+    interval and reconnects reusing the same tuple between scans are invisible.
+    MIN_PERIOD keeps very short application bursts out of the report."""
 
     MIN_EVENTS = 7
     MAX_EVENTS = 64
@@ -1087,6 +1141,9 @@ class SessionStore:
         " ts REAL PRIMARY KEY, rx_bps REAL NOT NULL, tx_bps REAL NOT NULL)",
         "CREATE TABLE IF NOT EXISTS sessions ("
         " started REAL PRIMARY KEY, version TEXT, ended REAL)",
+        "CREATE TABLE IF NOT EXISTS connection_history ("
+        " connection_id TEXT PRIMARY KEY, last_seen REAL NOT NULL, payload TEXT NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS connection_history_seen ON connection_history(last_seen)",
     )
 
     # Databases written by 0.12 and earlier have no `ended` column. Adding it
@@ -1251,6 +1308,29 @@ class SessionStore:
         except sqlite3.Error as e:
             self.error = str(e)
 
+    def record_lifecycles(self, rows: List[dict]):
+        if self._db is None:
+            return
+        try:
+            with self._db:
+                self._db.executemany(
+                    "INSERT INTO connection_history VALUES (?,?,?) "
+                    "ON CONFLICT(connection_id) DO UPDATE SET "
+                    "last_seen=excluded.last_seen, payload=excluded.payload",
+                    [(row["connection_id"], row["last_seen"], json.dumps(row)) for row in rows])
+        except sqlite3.Error as e:
+            self.error = str(e)
+
+    def recent_lifecycles(self, limit: int = 500) -> List[dict]:
+        if self._db is None:
+            return []
+        try:
+            return [json.loads(row[0]) for row in self._db.execute(
+                "SELECT payload FROM connection_history ORDER BY last_seen DESC LIMIT ?",
+                (int(limit),))]
+        except (sqlite3.Error, ValueError):
+            return []
+
     def record_sample(self, ts: float, rx_bps: float, tx_bps: float):
         if self._db is None:
             return
@@ -1278,6 +1358,7 @@ class SessionStore:
         cutoff = time.time() - days * 86400
         try:
             self._db.execute("DELETE FROM contacts WHERE last_seen < ?", (cutoff,))
+            self._db.execute("DELETE FROM connection_history WHERE last_seen < ?", (cutoff,))
             self._db.execute("DELETE FROM samples WHERE ts < ?", (cutoff,))
             self._db.commit()
         except sqlite3.Error:
@@ -1289,6 +1370,7 @@ class SessionStore:
             return False
         try:
             self._db.execute("DELETE FROM contacts")
+            self._db.execute("DELETE FROM connection_history")
             self._db.execute("DELETE FROM samples")
             self._db.commit()
         except sqlite3.Error as e:
@@ -1854,6 +1936,8 @@ class ConnScanner(QtCore.QThread):
     peerIo = QtCore.pyqtSignal(dict)
     #: how much of the last scan this process was allowed to see
     scanStats = QtCore.pyqtSignal(dict)
+    scanFailed = QtCore.pyqtSignal(str)
+    lifecycles = QtCore.pyqtSignal(list)
 
     def __init__(self, interval=3.0, parent=None, rdns: Optional[RDnsCache] = None,
                  proc_io: Optional[ProcTrafficSampler] = None):
@@ -1870,6 +1954,11 @@ class ConnScanner(QtCore.QThread):
         self._pid_names: Dict[int, str] = {}
         self.proc_io = proc_io if proc_io is not None else ProcTrafficSampler()
         self.scan_stats: Dict[str, int] = {}
+        self.scan_error = ""
+        self.lifecycle_tracker = ConnectionLifecycleTracker()
+        self.lifecycle_rows = []
+        self._identities = {}
+        self._processes = {}
 
     def stop(self):
         self._mtx.lock()
@@ -1961,6 +2050,11 @@ class ConnScanner(QtCore.QThread):
         except Exception:
             return ""
 
+    def _process_object(self, pid):
+        if pid not in self._processes:
+            self._processes[pid] = psutil.Process(pid)
+        return self._processes[pid]
+
     def _proc_name(self, pid: Optional[int]) -> str:
         """Process name for a pid, memoised for the duration of one scan.
 
@@ -1974,11 +2068,36 @@ class ConnScanner(QtCore.QThread):
         if cached is not None:
             return cached
         try:
-            name = psutil.Process(pid).name()
+            name = self._process_object(pid).name()
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             name = ""
         self._pid_names[pid] = name
         return name
+
+    def _proc_identity(self, pid):
+        if not pid:
+            return "", 0.0
+        if pid in self._identities:
+            return self._identities[pid]
+        executable, started = "", 0.0
+        try:
+            process = self._process_object(pid)
+            try:
+                value = process.create_time()
+                if isinstance(value, (int, float)):
+                    started = float(value)
+            except (psutil.Error, OSError):
+                pass
+            try:
+                value = process.exe()
+                if isinstance(value, str):
+                    executable = value
+            except (psutil.Error, OSError):
+                pass
+        except (psutil.Error, OSError):
+            pass
+        self._identities[pid] = executable, started
+        return executable, started
 
     def _scan_psutil(self) -> Tuple[List[ConnPoint], List[ListenPoint], Dict[str, int]]:
         """One pass over the socket table: new remote contacts, the current
@@ -1989,13 +2108,19 @@ class ConnScanner(QtCore.QThread):
         listening: List[ListenPoint] = []
         state_counts: Dict[str, int] = {}
         self._pid_names = {}
+        self._identities = {}
+        self._processes = {}
         remote = unattributed = 0
         try:
             conns = psutil.net_connections(kind="inet")
         except Exception as e:
-            self.event.emit(f"[!] net_connections failed: {e}")
+            self.lifecycle_tracker.continuous = False
+            self.lifecycle_rows = []
+            self.scan_error = f"net_connections failed: {e}"
+            self.event.emit(f"[!] {self.scan_error}")
             return out, listening, state_counts
 
+        self.scan_error = ""
         now = time.time()
         cutoff = now - 600
         self._seen = {k: t for k, t in self._seen.items() if t >= cutoff}
@@ -2043,11 +2168,8 @@ class ConnScanner(QtCore.QThread):
             if not c.pid:
                 unattributed += 1
 
-            if key in self._seen and (now - self._seen[key]) < 20:
-                continue
-            self._seen[key] = now
-
             proc_name = self._proc_name(c.pid)
+            executable, process_started = self._proc_identity(c.pid)
 
             lat, lon, where, country = self._geo_lookup(ip)
             asn = self._asn_lookup(ip) if not self._is_privateish(ip) else ""
@@ -2056,7 +2178,21 @@ class ConnScanner(QtCore.QThread):
                                  lat=lat or 0.0, lon=lon or 0.0, label=label, ts=now,
                                  process=proc_name, asn=asn, state=status,
                                  country=country, host=self.rdns.get(ip) or "",
-                                 location=where))
+                                 location=where, pid=int(c.pid or 0),
+                                 executable=executable, process_started=process_started,
+                                 local_ip=normalize_ip(c.laddr.ip) if c.laddr else "",
+                                 local_port=int(c.laddr.port) if c.laddr else 0))
+
+        self.lifecycle_rows = self.lifecycle_tracker.update([p.__dict__ for p in out], now)
+        out = []
+        for row in self.lifecycle_rows:
+            if row["lifecycle"] == "closed":
+                continue
+            key = f"{row['proto']}:{row['ip']}:{row['port']}"
+            if row["lifecycle"] != "opened" and key in self._seen and now - self._seen[key] < 20:
+                continue
+            self._seen[key] = now
+            out.append(ConnPoint(**{k: row[k] for k in ConnPoint.__dataclass_fields__}))
 
         self.scan_stats = {
             "remote": remote,
@@ -2069,7 +2205,14 @@ class ConnScanner(QtCore.QThread):
     def run(self):
         while not self._stop:
             pts, listening, states = self._scan_psutil()
+            if self.scan_error:
+                self.scanFailed.emit(self.scan_error)
+                # Keep the last valid snapshot; failure is not an empty scan.
+                if self._sleep(self.interval):
+                    break
+                continue
             self.listeners.emit([lp.__dict__ for lp in listening])
+            self.lifecycles.emit(self.lifecycle_rows)
             self.states.emit(states)
             self.scanStats.emit(dict(self.scan_stats))
             if pts:
@@ -2534,6 +2677,78 @@ class ListenersTab(QtWidgets.QWidget):
             for r in range(self.proxy.rowCount()):
                 w.writerow([csv_safe(self.proxy.index(r, c).data())
                             for c in range(self.proxy.columnCount())])
+
+
+class MonitoringHealthIndicator(QtWidgets.QLabel):
+    """Socket-monitor freshness, independent of frozen views and wall-clock changes."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setWordWrap(True)
+        self.setFont(HackerFont.mono(9))
+        self.started = time.monotonic()
+        self.last_success = None
+        self.last_success_wall = None
+        self.error = ""
+        self.stats = None
+        self.interval = 3.0
+        self.refresh()
+        self.timer = QtCore.QTimer(self)
+        self.timer.timeout.connect(self.refresh)
+        self.timer.start(1000)
+
+    def record_success(self, stats: dict):
+        self.last_success = time.monotonic()
+        self.last_success_wall = time.time()
+        self.stats = dict(stats)
+        self.error = ""
+        self.refresh()
+
+    def record_failure(self, error: str):
+        self.error = error
+        self.refresh()
+
+    def refresh(self, interval: Optional[float] = None):
+        if interval is not None:
+            self.interval = interval
+        # Allow two scan intervals plus the bounded ss sampling overhead.
+        threshold = max(10.0, 2 * self.interval + ProcTrafficSampler.TIMEOUT)
+        now = time.monotonic()
+        age = max(0.0, now - (self.last_success if self.last_success is not None
+                              else self.started))
+        stale = age > threshold
+        if self.error:
+            state, colour = "ERROR — data stale", RED
+        elif stale:
+            state, colour = "STALE — scan overdue", AMBER
+        elif self.last_success is None:
+            state, colour = "STARTING — waiting for first scan", AMBER
+        elif self.stats.get("unattributed", 0):
+            state, colour = "LIVE — limited attribution", AMBER
+        else:
+            state, colour = "LIVE", PHOSPHOR
+
+        last = "last success: never"
+        if self.last_success is not None:
+            last = (f"last success: {time.strftime('%H:%M:%S', time.localtime(self.last_success_wall))}"
+                    f" ({int(age)}s ago)")
+        coverage = "process attribution: unknown"
+        if self.stats is not None:
+            total = int(self.stats.get("remote", 0))
+            missing = int(self.stats.get("unattributed", 0))
+            coverage = (f"process attribution: {total - missing}/{total} observed remote sockets"
+                        if total else "process attribution: no remote sockets observed")
+            coverage += " · elevated" if self.stats.get("elevated") else " · current-user permissions"
+        self.setText(f"MONITOR: {state}  |  {last}  |  {coverage}")
+        self.setStyleSheet(f"color: {colour.name()}; padding: 4px;")
+        detail = (f"Socket data is stale after {threshold:g}s without a successful scan.\n"
+                  "Attribution covers observed remote sockets only; it does not prove all sockets are visible.\n"
+                  "Missing owners can result from permissions or processes exiting.\n"
+                  "Health stays live while the view is frozen.")
+        if self.error:
+            detail += f"\nLast scan error: {self.error}"
+        self.setToolTip(detail)
 
 
 class BlackIceDashboard(QtWidgets.QWidget):
@@ -3947,7 +4162,8 @@ class ConnectionsTab(QtWidgets.QWidget):
         the view still would wreck the measurement."""
         for p in points:
             key = f"{p.get('proto', '?')}:{p.get('ip', '?')}:{int(p.get('port', 0))}"
-            self.beacons.observe(key, float(p.get("ts", time.time())))
+            if p.get("lifecycle", "opened") == "opened":
+                self.beacons.observe(key, float(p.get("ts", time.time())))
 
     def _on_filter_typed(self, text: str):
         """Typing in the box always means a plain search over every column;
@@ -4098,6 +4314,13 @@ class ConnectionsTab(QtWidgets.QWidget):
             if cell is not None:
                 cell.setForeground(brush)
         state_cell = self.model.item(row, self.C_STATE)
+        process_cell = self.model.item(row, self.C_PROCESS)
+        if process_cell is not None:
+            process_cell.setToolTip(
+                f"Latest observed owner: PID {point.get('pid') or 'unknown'}\n"
+                f"Executable: {point.get('executable') or 'unavailable'}\n"
+                f"Process started: {_stamp(point['process_started']) if point.get('process_started') else 'unknown'}\n"
+                "Enable HISTORY and select CONNECTION LIFECYCLES to inspect separate owners.")
         if state_cell is not None and not point.get("watch"):
             state_cell.setForeground(QtGui.QBrush(state_color(point.get("state", ""))))
 
@@ -4127,9 +4350,9 @@ class ConnectionsTab(QtWidgets.QWidget):
                 point["fcrdns"] = self._fcrdns[ip]
             if self.resolve_hosts and not host:
                 unresolved.append(ip)
-            # Every sighting feeds the rhythm detector, repeats included —
-            # the gaps between them are the whole signal.
-            self.beacons.observe(key, ts)
+            # Count new socket lifetimes, never periodic refreshes of an open socket.
+            if p.get("lifecycle", "opened") == "opened":
+                self.beacons.observe(key, ts)
             point["beacon"] = self.beacons.verdict(key)
             point["anomaly"] = (self.process_baseline.judge(point)
                                 if self.process_baseline else [])
@@ -4515,6 +4738,9 @@ class HistoryTab(QtWidgets.QWidget):
     (C_FIRST, C_LAST, C_HITS, C_PROTO, C_IP, C_HOST,
      C_PORT, C_LOCATION, C_COUNTRY, C_ASN, C_PROCESS) = range(11)
 
+    IDENTITY_COLS = ["PID", "Executable", "Process Started", "Local Address",
+                     "Local Port", "Lifecycle", "Closed Observed", "Connection ID"]
+
     LIMITS = (200, 500, 2000, 10000)
 
     snapshotRequested = QtCore.pyqtSignal()
@@ -4550,6 +4776,12 @@ class HistoryTab(QtWidgets.QWidget):
             "QComboBox { background: #07100a; color:#00aa44; border: 1px solid #0b2a12; padding: 2px; }"
             "QAbstractItemView { background: #07100a; color:#00ff66; selection-background-color:#0b2a12; }"
         )
+
+        self.identity_mode = QtWidgets.QCheckBox("CONNECTION LIFECYCLES")
+        self.identity_mode.setFont(HackerFont.mono(9))
+        self.identity_mode.setStyleSheet("QCheckBox { color:#00ff66; }")
+        self.identity_mode.setToolTip("Separate socket lifetimes and process identities. Only recorded while HISTORY is on.")
+        self.identity_mode.toggled.connect(lambda _on: self.refresh())
 
         self.refresh_btn = _hacker_button("↻ REFRESH")
         self.export_btn = _hacker_button("⤓ EXPORT CSV")
@@ -4596,6 +4828,7 @@ class HistoryTab(QtWidgets.QWidget):
         top = QtWidgets.QHBoxLayout()
         top.addWidget(self.title)
         top.addStretch(1)
+        top.addWidget(self.identity_mode)
         top.addWidget(self.limit_combo)
         top.addSpacing(8)
         top.addWidget(self.refresh_btn)
@@ -4625,6 +4858,14 @@ class HistoryTab(QtWidgets.QWidget):
 
     def refresh(self):
         self.model.removeRows(0, self.model.rowCount())
+        columns = self.COLS + (self.IDENTITY_COLS if self.identity_mode.isChecked() else [])
+        self.model.setColumnCount(len(columns))
+        self.model.setHorizontalHeaderLabels(columns)
+        self.title.setText("RECORDED HISTORY — " + (
+            "CONNECTION LIFECYCLES" if self.identity_mode.isChecked() else "CONTACTS"))
+        if self.identity_mode.isChecked():
+            for offset, width in enumerate((75, 220, 170, 140, 90, 220, 170, 260)):
+                self.view.setColumnWidth(len(self.COLS) + offset, width)
         if not self._enabled():
             self.summary.setText(
                 "History recording is OFF — nothing is read and nothing is written. "
@@ -4634,7 +4875,8 @@ class HistoryTab(QtWidgets.QWidget):
             return
         for btn in (self.export_btn, self.forget_btn):
             btn.setEnabled(True)
-        rows = self.store.recent(self.limit())
+        rows = (self.store.recent_lifecycles(self.limit()) if self.identity_mode.isChecked()
+                else self.store.recent(self.limit()))
         for row in rows:
             self.model.appendRow(self._row_items(row))
         contacts, samples = self.store.counts()
@@ -4644,8 +4886,10 @@ class HistoryTab(QtWidgets.QWidget):
             since = time.strftime("%Y-%m-%d", time.localtime(runs["first"]))
             watched = (f" · watched {human_duration(runs['watched'])} across "
                        f"{runs['sessions']} session(s) since {since}")
+        shown = (f"{len(rows)} recorded lifecycles shown" if self.identity_mode.isChecked()
+                 else f"{len(rows)} of {contacts} recorded contacts")
         self.summary.setText(
-            f"{len(rows)} of {contacts} recorded contacts · {samples} bandwidth samples"
+            f"{shown} · {samples} bandwidth samples"
             f"{watched} · retention {SessionStore.RETENTION_DAYS} days · {self.store.path}")
 
     def _row_items(self, row: dict) -> List[QtGui.QStandardItem]:
@@ -4668,8 +4912,22 @@ class HistoryTab(QtWidgets.QWidget):
             self._item(str(row.get("asn", "") or "")),
             self._item(str(row.get("process", "") or "")),
         ]
+        if self.identity_mode.isChecked():
+            started = float(row.get("process_started", 0) or 0)
+            closed = row.get("closed_at")
+            items.extend([
+                self._item(str(row.get("pid") or "unknown"), int(row.get("pid") or 0)),
+                self._item(row.get("executable") or "unavailable"),
+                self._item(_stamp(started) if started else "unknown", started),
+                self._item(row.get("local_ip", "")),
+                self._item(str(row.get("local_port", 0)), int(row.get("local_port", 0))),
+                self._item("closed (observed)" if closed is not None else "last observed; end unknown"),
+                self._item(_stamp(closed) if closed is not None else "", closed or 0),
+                self._item(row.get("connection_id", "")),
+            ])
         brush = QtGui.QBrush(PHOSPHOR_DIM if is_privateish(ip) else PHOSPHOR)
         for it in items:
+            it.setToolTip(it.text())
             it.setForeground(brush)
         return items
 
@@ -4703,7 +4961,8 @@ class HistoryTab(QtWidgets.QWidget):
     def export_csv(self, path: str):
         with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
-            w.writerow(self.COLS)
+            w.writerow([self.model.headerData(c, Qt.Orientation.Horizontal)
+                        for c in range(self.model.columnCount())])
             for r in range(self.proxy.rowCount()):
                 w.writerow([csv_safe(self.proxy.index(r, c).data())
                             for c in range(self.proxy.columnCount())])
@@ -4799,6 +5058,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.scanner.listeners.connect(self._on_listeners)
         self.scanner.states.connect(self._on_states)
         self.scanner.scanStats.connect(self._on_scan_stats)
+        self.monitor_health = MonitoringHealthIndicator(self)
+        self.statusBar().addWidget(self.monitor_health, 1)
+        self.scanner.scanFailed.connect(self.monitor_health.record_failure)
+        self.scanner.lifecycles.connect(self._on_lifecycles)
         self.scanner.event.connect(self.dash.set_event)
         self.scanner.procIo.connect(self.stats.set_proc_io)
         self.scanner.peerIo.connect(self.conns.set_peer_io)
@@ -4999,6 +5262,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _on_scan_interval(self, secs: float):
         self.scanner.set_interval(secs)
+        self.monitor_health.refresh(secs)
         self.cfg.set("dash/scan_interval", float(secs))
         self.dash.set_event(f"[*] socket scan interval set to {secs:g}s")
 
@@ -5031,6 +5295,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_scan_stats(self, stats: Dict[str, int]):
         """Keep the status line honest about how much of the socket table
         this process is allowed to attribute."""
+        self.monitor_health.record_success(stats)
         scope = attribution_summary(stats)
         if scope != self._scope:
             self._scope = scope
@@ -5241,6 +5506,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.move(screen.availableGeometry().center() - self.rect().center())
 
     def _ui_tick(self):
+        self.monitor_health.refresh(self.dash.scan_interval())
         try:
             names = list(psutil.net_io_counters(pernic=True).keys())
             if self.dash.hide_virtual.isChecked():
@@ -5296,6 +5562,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._sample_rx = self._sample_tx = 0.0
         self._sample_n = 0
         self._sample_flushed = now
+
+    def _on_lifecycles(self, rows: list):
+        if self.store.enabled:
+            self.store.record_lifecycles(rows)
 
     def _on_points(self, points: list):
         if self.store.enabled:
@@ -5594,7 +5864,7 @@ def emit_scan_json(pass_no: int, contacts: List[dict], listeners: List[dict],
                    opened: List[dict], closed: List[dict],
                    states: Dict[str, int],
                    proc_bytes: Dict[str, Tuple[int, int]],
-                   rules: "RuleSet", stream=None) -> dict:
+                   rules: "RuleSet", stream=None, lifecycles=None) -> dict:
     """One newline-delimited JSON object per scan.
 
     NDJSON rather than one big document at the end: the point of a stream is
@@ -5610,6 +5880,7 @@ def emit_scan_json(pass_no: int, contacts: List[dict], listeners: List[dict],
         "listeners": listeners,
         "listeners_opened": opened,
         "listeners_closed": closed,
+        "connections": lifecycles or [],
         "states": states,
         "proc_bytes": {name: {"rx": rx, "tx": tx}
                        for name, (rx, tx) in sorted(proc_bytes.items())},
@@ -5658,9 +5929,12 @@ def run_headless(args) -> int:
     app = QtCore.QCoreApplication.instance() or QtCore.QCoreApplication([sys.argv[0]])
     del app
 
-    rules = RuleSet.load(args.watchlist or default_watchlist_path())
+    rules = RuleSet.load(args.watchlist or default_watchlist_path(),
+                         required=bool(args.watchlist))
     for err in rules.errors:
         print(f"[!] watchlist: {err}", file=sys.stderr)
+    if rules.errors:
+        return EXIT_ERROR
 
     scanner = ConnScanner(interval=args.interval)
     agg = ContactAggregator(rules)
@@ -5681,6 +5955,9 @@ def run_headless(args) -> int:
     try:
         while True:
             points, listen, st = scanner._scan_psutil()
+            if scanner.scan_error:
+                print(f"[!] {scanner.scan_error}", file=sys.stderr)
+                return EXIT_ERROR
             if args.resolve:
                 for p in points:
                     if not p.host:
@@ -5698,7 +5975,7 @@ def run_headless(args) -> int:
 
             if args.json:
                 emit_scan_json(passes, contacts, listeners, opened, closed,
-                               states, proc_bytes, rules)
+                               states, proc_bytes, rules, lifecycles=scanner.lifecycle_rows)
             else:
                 for listener in filter(is_notable_listener, opened):
                     print(f"  [+] PORT OPENED  {ListenersTab.describe(listener)}", file=out)

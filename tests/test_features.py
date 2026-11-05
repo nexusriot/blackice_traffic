@@ -609,6 +609,8 @@ class TestCli(unittest.TestCase):
         tmp = tempfile.mkdtemp()
         try:
             path = os.path.join(tmp, "out.csv")
+            with open(os.path.join(tmp, "none.txt"), "w", encoding="utf-8"):
+                pass
             args = bit.build_arg_parser().parse_args(
                 ["--headless", "--duration", "0", "--export", path,
                  "--watchlist", os.path.join(tmp, "none.txt")])
@@ -1163,6 +1165,17 @@ class TestMainWindowFeatures(unittest.TestCase):
             w._export_listeners()
         self.assertTrue(os.path.exists(path))
         self.assertIn("listeners CSV exported", w.dash.log.toPlainText())
+
+    def test_monitor_health_updates_while_frozen_on_another_tab(self):
+        w = self._window()
+        w._on_freeze(True)
+        w.tabs.setCurrentWidget(w.conns)
+        w.scanner.scanFailed.emit("permission denied")
+        self.assertIn("ERROR", w.monitor_health.text())
+        w.scanner.scanStats.emit({"remote": 4, "unattributed": 1})
+        self.assertIn("LIVE", w.monitor_health.text())
+        self.assertIn("3/4 observed remote sockets", w.monitor_health.text())
+        self.assertIs(w.monitor_health.parent(), w.statusBar())
 
     def test_listen_tab_exists_and_receives_listeners(self):
         w = self._window()
