@@ -50,6 +50,9 @@ them back out of `/proc` and `ss`.
   on its own and handling SIGINT
 - history and config surviving a process restart, including a `SIGKILL`
 - the full `MainWindow` starting, scanning and shutting its threads down
+- **scan cost**: 50/200/800 real TCP pairs, CPU per scan printed per size,
+  a per-socket ceiling and a linear-growth check (the soft fd limit is raised
+  to fit; the unprivileged pass benchmarks the loopback-only path)
 
 ## What it does not cover, and why
 

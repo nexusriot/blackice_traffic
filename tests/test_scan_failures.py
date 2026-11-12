@@ -8,6 +8,7 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import blackice_traffic as bit
+from blackice.cli import headless as bheadless
 
 
 class TestScanFailures(unittest.TestCase):
@@ -47,7 +48,7 @@ class TestScanFailures(unittest.TestCase):
             stdout, stderr = io.StringIO(), io.StringIO()
             with mock.patch.object(bit.psutil, "net_connections",
                                    side_effect=PermissionError("denied")), \
-                 mock.patch.object(bit, "default_watchlist_path",
+                 mock.patch.object(bheadless, "default_watchlist_path",
                                    return_value=os.path.join(directory, "absent")), \
                  contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
                 self.assertEqual(bit.run_headless(args), bit.EXIT_ERROR)

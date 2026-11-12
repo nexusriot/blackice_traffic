@@ -17,7 +17,8 @@ WARNING: this __not__ a hack tool, just a educational project made just 4fun
 ---
 ## Features
 
-Current release: **0.16.0** — connection lifecycles and process identity history.
+Current release: **0.18.1** — process tree, history timeline, map replay, local blocklists, and a package split
+(Qt-free core, background history writes, versioned database schema).
 
 - Old‑school **BLACK ICE / cyberpunk** interface  :) 
 - Live RX/TX bandwidth (per interface or total)  
@@ -53,9 +54,32 @@ Current release: **0.16.0** — connection lifecycles and process identity histo
 - **HISTORY tab** — browse, filter and export what the history database has recorded
   across earlier runs, including how long this machine has been watched and over how
   many sessions (only when recording is on)
-- **Per-process behavioural baseline** — with history on, the app learns which networks
-  and countries each program normally talks to, and flags a contact that falls outside
-  its own habits. Your machine's record, checkable offline; no feed to go stale
+- **History timeline** — HISTORY → **TIMELINE** draws every recorded socket lifetime as a
+  bar in a per-program swimlane (or per binary, or per network) over the last 1h–30d, with
+  the bandwidth curve on top. Wheel zooms time, drag pans, click a bar for its endpoint,
+  owner and duration. A socket whose close was never observed is drawn hollow. Watchlist
+  hits are red, binary-integrity flags amber, and the filter box narrows the lanes
+- **Map replay** — MAP → **⟲ REPLAY HISTORY** plays recorded connections back on the
+  offline map: scrub the slider or press ▶ to watch the last 1h–30d in 20s/60s/3m, with
+  closed connections fading out; **WHOLE WINDOW** shows every endpoint in the period at
+  once, sized by how many connections it had. Live scanning carries on underneath and the
+  live view comes back when replay is switched off
+- **PROCS tab** — a process tree: every program that owns a socket, under the chain of
+  processes that started it (user, binary, command line, start time), with its connections
+  and listeners as leaves. Answers *who launched the thing that is talking* — a shell under
+  a web server, a `curl` under a cron job. Filter, *flagged only*, and expand/collapse
+  state that survives the once-per-scan refresh; double-click filters CONTACTS to it
+- **Per-process behavioural baseline** — with history on, the app learns which networks,
+  countries and **binaries** each program normally uses, and flags a contact that falls
+  outside its own habits. Habits are recorded per program, so two programs sharing a CDN
+  no longer overwrite each other, and a familiar name (`sshd`) running from a binary it
+  has never run from is called out. Your machine's record, checkable offline; no feed to
+  go stale
+- **Executable integrity flags** — a connection whose owning process runs from an
+  anonymous memory file (`memfd`, fileless execution), from a binary that has since been
+  deleted from disk, or out of `/tmp`, `/var/tmp` or `/dev/shm` is flagged and announced
+  once. A binary merely *replaced* by a package upgrade is not, and a real AppImage
+  mount under `/tmp/.mount_*` is exempt
 - **Beacon detection** — endpoints contacted on a metronome are reported with their
   measured period and jitter
 - **Connection lifecycles** — tracks individual local/remote socket pairs through
@@ -72,6 +96,9 @@ Current release: **0.16.0** — connection lifecycles and process identity histo
   or `SYN_SENT` (connections not completing) says so instead of just drawing a bar
 - **ASN clustering on the map** — zoomed out, contacts roll up into one marker per
   owning network; zoom past 3× to split them back into individual endpoints
+- **Local blocklists** — `include firehol_level1.netset` in the watchlist pulls in a local
+  file of IPs/CIDRs, indexed so even a 100k-line list costs a handful of lookups per contact.
+  You download and refresh it; the app never does
 - **Watchlist rules** — your own CIDR / port / ASN / country / process / host rules
   flag matching contacts red and raise an alert banner
 - **▤ HISTORY** toggle — optional, off by default: records contacts and bandwidth to a
@@ -160,7 +187,8 @@ or export is written for a failed scan. An absent default watchlist is allowed.
 The GUI retains its last valid socket snapshot on scan failure and logs the error.
 
 `--watch` exit codes: `0` nothing flagged, `2` error, `3` watchlist hit, `4` a sensitive
-port became reachable from any interface. An exposure outranks a watchlist hit — a port
+port became reachable from any interface. Executable integrity findings are printed
+(`[~] INTEGRITY`, and sent with `--notify`) once per process but do not change the exit code. An exposure outranks a watchlist hit — a port
 that just opened to the world is news about this machine, not about a list.
 
 | flag | meaning |
@@ -184,6 +212,8 @@ that just opened to the world is news about this machine, not about a list.
 | `NEW` | address never seen in an earlier session |
 | `⚑LABEL` | matched one of your watchlist rules |
 | `⚠AS… NEW FOR <proc>` | outside this program's learned habits |
+| `⚠<path> NEW BINARY FOR <proc>` | a known program name running from a binary it never used before |
+| `✗EXE IN MEMORY (memfd)` / `✗EXE DELETED` / `✗EXE IN /tmp` | where the owning process runs from is suspicious |
 | `◷BEACON ~300s ±2s ×14` | contacted on a regular timer |
 | `?PTR` | the hostname does not resolve back to this address |
 
@@ -204,7 +234,18 @@ asn       AS13335            CLOUDFLARE
 country   RU
 process   nc
 host      .example.com
+include   firehol_level1.netset   FIREHOL L1
 ```
+
+`include` pulls in a **local blocklist file**: one IP or CIDR per line, `#` or `;`
+comments, anything after the first token ignored — the shape FireHOL netsets,
+Spamhaus DROP and plain IP dumps already have. Relative paths are taken from the
+watchlist's folder. Lists are indexed by prefix length, so a 100,000-line file costs a
+couple of dozen set lookups per contact, not 100,000 comparisons. Lines that are not
+addresses are counted and skipped (the editor's tooltip and the event log say how many);
+a missing or unreadable file is an error, exactly like a malformed rule. Fetching and
+refreshing the file is up to you — the app never downloads it, which keeps the "no feed
+to go stale" promise honest: the list is as fresh as you made it, and you can see its date.
 
 Matching contacts turn red, get the rule's label in the **Flags** column, and raise the
 alert banner on the BLACK ICE tab. Nothing here is downloaded or updated: a bundled
@@ -229,6 +270,13 @@ link-local addresses are never flagged, so your own LAN does not drown the signa
 Rows older than 30 days are dropped on startup. Turning the toggle off closes the
 database and stops recording. The **HISTORY** tab shows what is in there — sortable,
 filterable, exportable to CSV, with a **⌫ FORGET ALL** button that empties it.
+
+Writes happen on a background thread (the UI never waits for a disk sync), and an open
+socket's lifetime record is refreshed at most once a minute — opens and closes are still
+written as they are seen. Bytes moved per endpoint (TCP, from `ss`) are recorded too, so
+the HISTORY table has RX/TX. The schema is versioned with SQLite's `PRAGMA user_version`;
+an older database is upgraded one numbered step at a time, each step atomic, and a
+database written by a *newer* release is refused rather than modified.
 
 Building on a fresh machine
 -------------
@@ -360,8 +408,25 @@ byte, drives `--watch` to each of its exit codes off real port changes, and chec
 history and config survive a `SIGKILL`. It runs twice — once as root and once as
 `nobody` — because the process-attribution story differs between them.
 
+It also benchmarks the scanner: 50, 200 and 800 real TCP connections, CPU per scan
+printed per size, with a loose per-socket ceiling and a check that cost grows no faster
+than linearly. On a laptop the full scan path costs about 0.04 ms of CPU per socket.
+
 These tests skip outside the container, so neither suite needs the other and
 Docker is not required to develop.
+
+## Code layout
+
+```
+blackice_traffic.py   launcher (and a compatibility module re-exporting every name)
+blackice/
+  core/   scanner, history store, detectors, rules, process tree, timeline — no Qt
+  ui/     PyQt6 tabs, painted widgets, background threads (scanner, resolver, store writer)
+  cli/    --headless / --json / --watch / --selftest and main()
+```
+
+`core` and `cli` never import PyQt6, so `--headless`, `--watch` and `--selftest` run on a
+machine with no display and no Qt installed; the GUI is imported only when it starts.
 
 ## What it does not do
 
@@ -383,7 +448,12 @@ column comes back blank; the status line says what share could not be attributed
 a blank cell reads as *not permitted to know* rather than *no process*.
 
 The behavioural baseline needs history recording on, and judges only programs it has
-at least 20 recorded contacts for. Beacon detection uses newly observed socket lifetimes
+at least 20 recorded contacts for. Habits recorded before 0.17.0 are carried over on
+upgrade but have no binary path, so the NEW BINARY check starts once a program has been
+seen with one. Snap revisions, Nix store hashes and AppImage mount names are ignored when
+comparing binaries, so an update is not a new binary. Executable flags need to read
+`/proc/<pid>/exe`, which — like process attribution — works only for your own processes
+unless you are root. Beacon detection uses newly observed socket lifetimes
 and ignores startup sockets, persistent connections, and uncertain opens after failed
 scans. Periods below 45 seconds remain excluded to avoid short application bursts.
 A reported period is a measurement, not an accusation — an updater can be periodic too.

@@ -31,6 +31,8 @@ from PyQt6 import QtCore, QtWidgets
 from PyQt6.QtCore import Qt
 
 import blackice_traffic as bit
+from blackice.core import geo as bgeo, util as butil
+from blackice.cli import headless as bheadless, main as bmain, selftest as bselftest
 
 _app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([sys.argv[0]])
 
@@ -680,8 +682,8 @@ class TestScannerListenersAndStates(unittest.TestCase):
         city.city.name = "Berlin"
         city.country.iso_code = "DE"
         city.subdivisions = []
-        with mock.patch.object(bit, "HAVE_GEOIP", True), \
-             mock.patch.object(bit, "_geoip_reader", reader):
+        with mock.patch.object(bgeo, "HAVE_GEOIP", True), \
+             mock.patch.object(bgeo, "_geoip_reader", reader):
             lat, lon, label, country = bit.ConnScanner()._geo_lookup("8.8.8.8")
         self.assertEqual((lat, lon, country), (52.5, 13.4, "DE"))
         self.assertIn("Berlin", label)
@@ -1180,7 +1182,7 @@ class TestMainWindowFeatures(unittest.TestCase):
     def test_listen_tab_exists_and_receives_listeners(self):
         w = self._window()
         self.assertEqual([w.tabs.tabText(i) for i in range(w.tabs.count())],
-                         ["BLACK ICE", "CONTACTS", "LISTEN", "MAP", "STATS", "HISTORY"])
+                         ["BLACK ICE", "CONTACTS", "LISTEN", "PROCS", "MAP", "STATS", "HISTORY"])
         w.listen.set_listeners([_listener()])
         self.assertEqual(w.listen.model.rowCount(), 1)
 
@@ -1195,6 +1197,7 @@ class TestMainWindowFeatures(unittest.TestCase):
         w.dash.history_btn.setChecked(True)
         self.assertTrue(w.store.enabled)
         w._on_points([_contact()])
+        w.writer.drain()  # writes land on the StoreWriter thread
         self.assertEqual(w.store.counts()[0], 1)
         self.assertIn("history ENABLED", w.dash.log.toPlainText())
 
@@ -1205,6 +1208,7 @@ class TestMainWindowFeatures(unittest.TestCase):
         w.dash.history_btn.setChecked(True)
         w._on_points([_contact(ip="203.0.113.1"), _contact(ip="203.0.113.2")])
         w._on_points([_contact(ip="203.0.113.1")])
+        w.writer.drain()  # writes land on the StoreWriter thread
         rows = {r["ip"]: r["hits"] for r in w.store.recent()}
         self.assertEqual(rows, {"203.0.113.1": 2, "203.0.113.2": 1})
 
@@ -1267,9 +1271,11 @@ class TestMainWindowFeatures(unittest.TestCase):
         w.dash.history_btn.setChecked(True)
         snap = {"_totals": {"rx_bps": 100.0, "tx_bps": 50.0}}
         w._accumulate_sample(snap)
+        w.writer.drain()  # writes land on the StoreWriter thread
         self.assertEqual(w.store.counts()[1], 0)
         w._sample_flushed -= w.SAMPLE_PERIOD + 1
         w._accumulate_sample(snap)
+        w.writer.drain()  # writes land on the StoreWriter thread
         self.assertEqual(w.store.counts()[1], 1)
 
     def test_rollups_refresh_on_the_ui_tick(self):
@@ -1337,7 +1343,7 @@ class TestReadmeMatchesCode(unittest.TestCase):
         self.assertIn(f"default {int(parser.get_default('interval'))}", self.readme)
 
     def test_every_watchlist_rule_kind_has_an_example(self):
-        documented = set(re.findall(r"^(cidr|port|asn|country|process|host)\s",
+        documented = set(re.findall(r"^(cidr|port|asn|country|process|host|include)\s",
                                     self.readme, re.M))
         self.assertEqual(set(bit.RULE_KINDS), documented)
 
@@ -1655,17 +1661,17 @@ class TestRuleSetCidrIndexing(unittest.TestCase):
 
 class TestSelftestSkipsOptionalGeoip(unittest.TestCase):
     def test_absent_geoip_database_is_a_skip_not_a_failure(self):
-        with mock.patch.object(bit, "HAVE_GEOIP", False), \
-             mock.patch.object(bit, "_geoip_reader", None), \
-             mock.patch.object(bit, "init_geoip"), \
-             mock.patch.object(bit, "init_asn"):
+        with mock.patch.object(bgeo, "HAVE_GEOIP", False), \
+             mock.patch.object(bgeo, "_geoip_reader", None), \
+             mock.patch.object(bselftest, "init_geoip"), \
+             mock.patch.object(bselftest, "init_asn"):
             with mock.patch("sys.stdout", new=io.StringIO()) as out:
                 rc = bit.run_selftest()
         self.assertEqual(rc, 0)
         self.assertIn("[SKIP] geoip", out.getvalue())
 
     def test_a_real_failure_still_exits_non_zero(self):
-        with mock.patch.object(bit, "human_bps", return_value="wrong"):
+        with mock.patch.object(bselftest, "human_bps", return_value="wrong"):
             with mock.patch("sys.stdout", new=io.StringIO()) as out:
                 rc = bit.run_selftest()
         self.assertEqual(rc, 1)
@@ -1744,16 +1750,16 @@ class TestEphemeralPortNoise(unittest.TestCase):
     """A client churning outbound sockets must not drown the sentinel."""
 
     def test_the_kernel_range_is_read_when_available(self):
-        bit._port_range_cache = None
+        butil._port_range_cache = None
         with mock.patch("builtins.open", mock.mock_open(read_data="10000\t20000\n")):
             self.assertEqual(bit.local_port_range(), (10000, 20000))
-        bit._port_range_cache = None
+        butil._port_range_cache = None
 
     def test_an_unreadable_range_falls_back(self):
-        bit._port_range_cache = None
+        butil._port_range_cache = None
         with mock.patch("builtins.open", side_effect=OSError):
             self.assertEqual(bit.local_port_range(), bit._DEFAULT_PORT_RANGE)
-        bit._port_range_cache = None
+        butil._port_range_cache = None
 
     def test_a_churned_ephemeral_port_is_not_notable(self):
         lo, _hi = bit.local_port_range()
@@ -2149,8 +2155,8 @@ class TestNdjsonStream(unittest.TestCase):
     def test_json_implies_headless(self):
         args = bit.build_arg_parser().parse_args(["--json"])
         self.assertFalse(args.headless)
-        with mock.patch.object(bit, "run_headless", return_value=0) as run, \
-             mock.patch.object(bit, "init_geoip"), mock.patch.object(bit, "init_asn"):
+        with mock.patch.object(bmain, "run_headless", return_value=0) as run, \
+             mock.patch.object(bmain, "init_geoip"), mock.patch.object(bmain, "init_asn"):
             with self.assertRaises(SystemExit):
                 bit.main(["--json"])
         self.assertTrue(run.called)
@@ -2954,6 +2960,7 @@ class TestFreezeView(unittest.TestCase):
         self.w.dash.history_btn.setChecked(True)
         self.w.dash.freeze_btn.setChecked(True)
         self.w._on_points([_contact(ip="8.8.8.8")])
+        self.w.writer.drain()  # writes land on the StoreWriter thread
         self.assertEqual(self.w.store.counts()[0], 1)
 
     def test_the_rhythm_detector_is_still_fed(self):
@@ -3272,7 +3279,7 @@ class TestWatchMode(unittest.TestCase):
 
     def test_it_notifies_when_asked(self):
         out = io.StringIO()
-        with mock.patch.object(bit, "notify", return_value=True) as sent:
+        with mock.patch.object(bheadless, "notify", return_value=True) as sent:
             bit._watch_report([], [_listener(port=6379, process="redis-server")],
                               bit.RuleSet(), True, out)
         self.assertTrue(sent.called)
@@ -3280,7 +3287,7 @@ class TestWatchMode(unittest.TestCase):
 
     def test_it_stays_quiet_when_not_asked(self):
         out = io.StringIO()
-        with mock.patch.object(bit, "notify") as sent:
+        with mock.patch.object(bheadless, "notify") as sent:
             bit._watch_report([], [_listener(port=6379, process="redis-server")],
                               bit.RuleSet(), False, out)
         self.assertFalse(sent.called)
@@ -3295,8 +3302,8 @@ class TestWatchMode(unittest.TestCase):
             self.assertFalse(bit.notify("t", "b"))
 
     def test_watch_implies_headless(self):
-        with mock.patch.object(bit, "run_headless", return_value=0) as run, \
-             mock.patch.object(bit, "init_geoip"), mock.patch.object(bit, "init_asn"):
+        with mock.patch.object(bmain, "run_headless", return_value=0) as run, \
+             mock.patch.object(bmain, "init_geoip"), mock.patch.object(bmain, "init_asn"):
             with self.assertRaises(SystemExit):
                 bit.main(["--watch", "--duration", "0"])
         self.assertTrue(run.called)

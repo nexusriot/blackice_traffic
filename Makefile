@@ -1,4 +1,4 @@
-VERSION := $(shell sed -n 's/^APP_VERSION *= *"\(.*\)".*/\1/p' blackice_traffic.py)
+VERSION := $(shell sed -n 's/^APP_VERSION *= *"\(.*\)".*/\1/p' blackice/__init__.py)
 HOST_ARCH := $(shell dpkg --print-architecture 2>/dev/null || uname -m)
 
 .PHONY: all venv bin deb deb-amd64 deb-arm64 test test-e2e clean distclean help
@@ -37,7 +37,7 @@ venv: .venv/bin/python
 
 bin: blackice_traffic
 
-blackice_traffic: blackice_traffic.py requirements.txt
+blackice_traffic: blackice_traffic.py $(shell find blackice -name "*.py") requirements.txt
 	./build_linux_bin.sh
 	cp dist/blackice_traffic ./blackice_traffic
 
@@ -56,8 +56,9 @@ deb-arm64: bin
 	./build_deb_arm64.sh
 
 clean:
-	rm -rf build/ dist/ __pycache__/
-	rm -f blackice-traffic_*.deb blackice_traffic.spec blackice_traffic
+	rm -rf build/ dist/ .ruff_cache/ .pytest_cache/
+	find . -path ./.venv -prune -o -type d -name __pycache__ -exec rm -rf {} +
+	rm -f blackice-traffic_*.deb *.spec blackice_traffic
 
 distclean: clean
 	rm -rf .venv/

@@ -2,10 +2,10 @@
 set -euo pipefail
 
 arch="${1:-amd64}"
-version="$(sed -n 's/^APP_VERSION *= *"\(.*\)".*/\1/p' blackice_traffic.py)"
+version="$(sed -n 's/^APP_VERSION *= *"\(.*\)".*/\1/p' blackice/__init__.py)"
 
 if [ -z "$version" ]; then
-  echo "ERROR: could not read APP_VERSION from blackice_traffic.py"
+  echo "ERROR: could not read APP_VERSION from blackice/__init__.py"
   exit 1
 fi
 
@@ -22,7 +22,7 @@ if [ ! -f blackice_traffic ]; then
 fi
 
 echo "running core test (syntax check)"
-python3 -m py_compile blackice_traffic.py
+python3 -m py_compile blackice_traffic.py && python3 -m compileall -q blackice
 
 project="blackice-traffic_${version}_${arch}"
 folder_name="build/$project"

@@ -24,6 +24,8 @@ from PyQt6 import QtCore, QtWidgets
 from PyQt6.QtCore import Qt
 
 import blackice_traffic as bit
+from blackice.core import geo as bgeo
+from blackice.ui import map_tab as bmap
 
 _app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([sys.argv[0]])
 
@@ -42,8 +44,8 @@ class TestIpSortKey(unittest.TestCase):
 
 class TestResolveMyLocation(unittest.TestCase):
     def test_online_fallback_used_without_geoip(self):
-        with mock.patch.object(bit, "_geoip_reader", None), \
-             mock.patch.object(bit, "geo_online_ipapi", return_value=(48.2, 16.4, "Vienna AT")):
+        with mock.patch.object(bgeo, "_geoip_reader", None), \
+             mock.patch.object(bgeo, "geo_online_ipapi", return_value=(48.2, 16.4, "Vienna AT")):
             lat, lon, label = bit.resolve_my_location()
         self.assertEqual((lat, lon, label), (48.2, 16.4, "Vienna AT"))
 
@@ -54,10 +56,10 @@ class TestResolveMyLocation(unittest.TestCase):
         city.location.longitude = 13.4
         city.city.name = "Berlin"
         city.country.iso_code = "DE"
-        with mock.patch.object(bit, "HAVE_GEOIP", True), \
-             mock.patch.object(bit, "_geoip_reader", reader), \
-             mock.patch.object(bit, "get_public_ip", return_value="203.0.113.7"), \
-             mock.patch.object(bit, "geo_online_ipapi") as online:
+        with mock.patch.object(bgeo, "HAVE_GEOIP", True), \
+             mock.patch.object(bgeo, "_geoip_reader", reader), \
+             mock.patch.object(bgeo, "get_public_ip", return_value="203.0.113.7"), \
+             mock.patch.object(bgeo, "geo_online_ipapi") as online:
             lat, lon, label = bit.resolve_my_location()
         self.assertEqual((lat, lon), (52.5, 13.4))
         self.assertEqual(label, "Berlin DE")
@@ -66,16 +68,16 @@ class TestResolveMyLocation(unittest.TestCase):
     def test_geoip_failure_falls_back_online(self):
         reader = mock.Mock()
         reader.city.side_effect = ValueError("boom")
-        with mock.patch.object(bit, "HAVE_GEOIP", True), \
-             mock.patch.object(bit, "_geoip_reader", reader), \
-             mock.patch.object(bit, "get_public_ip", return_value="203.0.113.7"), \
-             mock.patch.object(bit, "geo_online_ipapi", return_value=(1.0, 2.0, "X")):
+        with mock.patch.object(bgeo, "HAVE_GEOIP", True), \
+             mock.patch.object(bgeo, "_geoip_reader", reader), \
+             mock.patch.object(bgeo, "get_public_ip", return_value="203.0.113.7"), \
+             mock.patch.object(bgeo, "geo_online_ipapi", return_value=(1.0, 2.0, "X")):
             lat, lon, label = bit.resolve_my_location()
         self.assertEqual((lat, lon, label), (1.0, 2.0, "X"))
 
     def test_total_failure_returns_none(self):
-        with mock.patch.object(bit, "_geoip_reader", None), \
-             mock.patch.object(bit, "geo_online_ipapi", return_value=(None, None, "ME")):
+        with mock.patch.object(bgeo, "_geoip_reader", None), \
+             mock.patch.object(bgeo, "geo_online_ipapi", return_value=(None, None, "ME")):
             lat, lon, _ = bit.resolve_my_location()
         self.assertIsNone(lat)
         self.assertIsNone(lon)
@@ -160,7 +162,7 @@ class TestMapTabLocate(unittest.TestCase):
     def _run_locate(self, focus, result=(50.1, 14.4, "Prague CZ")):
         # Run the worker body synchronously instead of spawning the thread.
         with mock.patch.object(bit.threading, "Thread") as thread_cls, \
-             mock.patch.object(bit, "resolve_my_location", return_value=result):
+             mock.patch.object(bmap, "resolve_my_location", return_value=result):
             self.tab.locate_me(focus=focus)
             self.assertFalse(self.tab.me_refresh.isEnabled())
             self.assertFalse(self.tab.focus_btn.isEnabled())
@@ -223,7 +225,7 @@ class TestLeafletBridge(unittest.TestCase):
         self.assertIn(".leaflet-pane", page)       # and its stylesheet
 
     def test_it_falls_back_to_the_cdn_when_the_copy_is_missing(self):
-        with mock.patch.object(bit, "_leaflet_asset", return_value=None):
+        with mock.patch.object(bmap, "_leaflet_asset", return_value=None):
             page, vendored = bit.leaflet_html()
         self.assertFalse(vendored)
         self.assertIn(bit.LEAFLET_CDN + "leaflet.js", page)
@@ -502,7 +504,7 @@ class TestMainWindowConfig(_CfgCase):
         w.tabs.setCurrentIndex(3)
         w.dash.config_btn.setChecked(True)
         self.assertTrue(self._cfg().enabled)
-        self.assertEqual(self._cfg().get("window/tab", -1, int), 3)
+        self.assertEqual(self._cfg().get("window/tab", "", str), w.tabs.tabText(3))
         self.assertIn("config saving ENABLED", w.dash.log.toPlainText())
 
     def test_round_trip_of_window_and_view_state(self):
@@ -538,7 +540,7 @@ class TestMainWindowConfig(_CfgCase):
         w.dash.config_btn.setChecked(True)
         w.tabs.setCurrentIndex(2)
         w.close()
-        self.assertEqual(self._cfg().get("window/tab", -1, int), 2)
+        self.assertEqual(self._cfg().get("window/tab", "", str), "LISTEN")
 
     def test_toggle_off_forgets_the_layout(self):
         w = self._window()
@@ -550,6 +552,14 @@ class TestMainWindowConfig(_CfgCase):
         self.assertFalse(stored.enabled)
         stored.set_enabled(True)  # peek behind the flag: the keys are really gone
         self.assertEqual(stored.get("window/tab", -1, int), -1)
+
+    def test_a_tab_saved_by_index_before_procs_existed_still_restores(self):
+        cfg = self._cfg()
+        cfg.set_enabled(True)
+        cfg.set("window/tab", 3)  # 0.17: MAP was the fourth tab
+        cfg.sync()
+        w = self._window()
+        self.assertEqual(w.tabs.tabText(w.tabs.currentIndex()), "MAP")
 
     def test_restore_ignores_out_of_range_tab(self):
         cfg = self._cfg()

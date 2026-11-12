@@ -62,7 +62,7 @@ if ! has_deps "$py"; then
 fi
 
 echo "building linux bin with $("$py" -c 'import sys; print(sys.executable)')"
-exec "$py" -m PyInstaller --noconfirm --windowed --hidden-import=psutil \
+exec "$py" -m PyInstaller --noconfirm --windowed --hidden-import=psutil --collect-submodules blackice \
   --add-data="resources/icon.ico:resources/." \
   --add-data="resources/icon.png:resources/." \
   --add-data="resources/world.bin:resources/." \

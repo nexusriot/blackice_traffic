@@ -1,11 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
 .venv/
+
+# Tool caches and local agent/editor state
+.ruff_cache/
+.pytest_cache/
+.serena/
 .vscode/
 .idea/
-__pycache__/
+
+# Build output (PyInstaller, make bin, make deb)
 build/
 dist/
-GeoLite2-City.mmdb
-blackice_traffic.spec
-blackice_traffic
-GeoLite2-ASN.mmdb
+*.spec
+/blackice_traffic
 blackice-traffic_*.deb
+
+# MaxMind GeoLite2 databases: not redistributable, dropped in by hand
+*.mmdb

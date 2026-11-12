@@ -216,6 +216,83 @@ class TestListenerDiffOverRealSockets(E2ECase):
 
 
 @requires_container
+class TestScanCostBenchmark(E2ECase):
+    """Sockets per scan against CPU per scan, on a real socket table.
+
+    Not a micro-benchmark of a mock: N real established TCP pairs, the full
+    scan path (psutil walk, /proc attribution, GeoIP/ASN lookups, lifecycle
+    tracking, `ss` byte counters, process ancestry). The table is printed so
+    a regression shows up as a number in the log; the assertions are loose
+    ceilings that only a real blow-up (something quadratic, a lookup per
+    socket that should be per pid) would cross."""
+
+    SIZES = (50, 200, 800)
+    REPEATS = 3
+    #: CPU per socket per scan we refuse to exceed, whatever the machine
+    CEILING_MS_PER_SOCKET = 2.0
+
+    def _open_pairs(self, n: int, server: socket.socket, host: str):
+        port = server.getsockname()[1]
+        for _ in range(n):
+            self.sockets.connect(host, port)
+            self.sockets.accept(server)
+
+    def _cost(self, scanner) -> float:
+        samples = []
+        for _ in range(self.REPEATS):
+            t0 = time.process_time()
+            scanner.scan()
+            scanner.proc_io.sample()
+            samples.append(time.process_time() - t0)
+        return sorted(samples)[len(samples) // 2]
+
+    @staticmethod
+    def _raise_fd_limit() -> int:
+        """Two descriptors per pair; the default soft limit (1024) stops
+        short of the largest size. Raising the soft limit up to the hard one
+        needs no privilege."""
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = 8192 if hard == resource.RLIM_INFINITY else min(hard, 8192)
+        if soft != resource.RLIM_INFINITY and soft < want:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+            soft = want
+        return soft
+
+    def test_scan_cost_scales_with_the_socket_table(self):
+        limit = self._raise_fd_limit()
+        sizes = [n for n in self.SIZES if 2 * n + 128 < limit]
+        self.assertGreaterEqual(len(sizes), 2, f"fd limit {limit} too low to benchmark")
+        host = PEER if HAVE_PEER else "127.0.0.1"
+        server = self.sockets.listen(0, host=host)
+        server.listen(1024)
+        rows = []
+        opened = 0
+        for size in sizes:
+            self._open_pairs(size - opened, server, host)
+            opened = size
+            scanner = bit.SocketScanner()
+            scanner.collect_processes = True
+            scanner.scan()  # prime caches and the lifecycle tracker
+            sockets = len(bit.psutil.net_connections(kind="inet"))
+            rows.append((size, sockets, self._cost(scanner)))
+        path = "remote (contact path)" if HAVE_PEER else "loopback only (contacts are dropped)"
+        print(f"\n  scan cost, {path}:", file=sys.stderr)
+        print("    pairs  sockets  cpu/scan   cpu/socket", file=sys.stderr)
+        for size, sockets, cost in rows:
+            print(f"    {size:5d}  {sockets:7d}  {cost * 1000:7.1f}ms  "
+                  f"{cost * 1000 / max(1, sockets):8.3f}ms", file=sys.stderr)
+        for size, sockets, cost in rows:
+            self.assertLess(cost * 1000 / max(1, sockets), self.CEILING_MS_PER_SOCKET,
+                            f"{size} pairs: {cost * 1000:.1f}ms for {sockets} sockets")
+        # 16x the sockets must not cost wildly more than 16x the CPU: a
+        # per-socket /proc walk or an O(n^2) dedupe would show up here.
+        (_s0, n0, c0), (_s1, n1, c1) = rows[0], rows[-1]
+        if c0 > 0.002:  # below ~2ms the ratio is timer noise
+            self.assertLess(c1 / c0, 3.0 * n1 / n0, "scan cost grows faster than linearly")
+
+
+@requires_container
 @requires_peer
 class TestRealContacts(E2ECase):
     def setUp(self):
