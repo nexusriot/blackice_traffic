@@ -101,6 +101,10 @@ Current release: **0.18.1** — process tree, history timeline, map replay, loca
   You download and refresh it; the app never does
 - **Watchlist rules** — your own CIDR / port / ASN / country / process / host rules
   flag matching contacts red and raise an alert banner
+- **Allow rules** — prefix any rule with `allow` (or right-click a contact → *Allow — stop
+  flagging*) to mark what it matches as known and fine: no watchlist hit, no behavioural
+  observation, no beacon report, no `--watch` exit code. Binary integrity flags and
+  *NEW BINARY* observations are never suppressed
 - **▤ HISTORY** toggle — optional, off by default: records contacts and bandwidth to a
   local SQLite database so they survive a restart, and marks endpoints never seen
   before as **NEW**
@@ -216,6 +220,7 @@ that just opened to the world is news about this machine, not about a list.
 | `✗EXE IN MEMORY (memfd)` / `✗EXE DELETED` / `✗EXE IN /tmp` | where the owning process runs from is suspicious |
 | `◷BEACON ~300s ±2s ×14` | contacted on a regular timer |
 | `?PTR` | the hostname does not resolve back to this address |
+| `✓LABEL` | covered by an allow rule — watchlist, behavioural and beacon flags suppressed |
 
 ## Watchlist
 
@@ -235,6 +240,9 @@ country   RU
 process   nc
 host      .example.com
 include   firehol_level1.netset   FIREHOL L1
+
+allow cidr     10.20.0.0/16       OFFICE VPN
+allow process  syncthing
 ```
 
 `include` pulls in a **local blocklist file**: one IP or CIDR per line, `#` or `;`
@@ -248,7 +256,24 @@ refreshing the file is up to you — the app never downloads it, which keeps the
 to go stale" promise honest: the list is as fresh as you made it, and you can see its date.
 
 Matching contacts turn red, get the rule's label in the **Flags** column, and raise the
-alert banner on the BLACK ICE tab. Nothing here is downloaded or updated: a bundled
+alert banner on the BLACK ICE tab.
+
+### Allow rules
+
+Any rule kind can be turned around by starting the line with `allow`. Whatever an allow
+rule matches is treated as known and fine: watchlist hits are dropped, the behavioural
+baseline's *new network / new country* observations and beacon reports are silenced,
+and `--watch` does not exit 3 for it. The row shows `✓LABEL` so it is always visible
+*why* nothing is flagged, `--json` records list it under `allowed`, and exports carry
+the `✓` label in their flags column. The beacon detector keeps measuring underneath,
+so deleting the allow rule brings its report straight back.
+
+Allow rules are checked per contact, against any watch rule: `allow process syncthing`
+silences a `country` or `include` hit for syncthing's traffic and nobody else's. Two
+things are never suppressed, because the rule an impersonator would most like you to
+write is `allow process sshd`: binary integrity flags (`✗EXE …`) and *NEW BINARY*
+observations. Right-click a contact → **Allow — stop flagging** to append an allow rule
+for its address, its network or its program. Nothing here is downloaded or updated: a bundled
 "known bad" list would be stale the day it shipped and unverifiable offline, so the
 rules are yours alone. Press **✎ EDIT RULES** to edit the file in-app — it parses on
 every keystroke and names the line number of anything malformed before you save —

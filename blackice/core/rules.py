@@ -12,6 +12,12 @@ from blackice.core.util import normalize_ip
 RULE_KINDS = ("cidr", "port", "asn", "country", "process", "host", "include")
 
 
+#: A rule line starting with this word is an allow rule: same kinds, same
+#: matching, opposite meaning. A contact it matches raises no watchlist hit,
+#: no behavioural observation and no beacon report.
+ALLOW = "allow"
+
+
 class Blocklist:
     """A local file of addresses and networks, indexed for O(prefix lengths)
     lookup — a 100k-line list must not cost 100k comparisons per contact.
@@ -85,11 +91,21 @@ class WatchRule:
     kind: str
     value: str
     label: str = ""
+    #: an allow rule suppresses what the other rules and detectors report
+    allow: bool = False
 
     def describe(self) -> str:
         if not self.label and self.kind == "include":
             return f"LIST {os.path.basename(self.value)}"
         return self.label or f"{self.kind.upper()} {self.value}"
+
+    def text(self) -> str:
+        """The rule as a watchlist line."""
+        bits = [ALLOW] if self.allow else []
+        bits += [self.kind, self.value]
+        if self.label:
+            bits.append(self.label)
+        return " ".join(bits)
 
 
 class RuleSet:
@@ -126,6 +142,10 @@ class RuleSet:
         return len(self.rules)
 
     @property
+    def allow_count(self) -> int:
+        return sum(1 for r in self.rules if r.allow)
+
+    @property
     def list_entries(self) -> int:
         """Networks contributed by included blocklists."""
         return sum(bl.entries for bl in self._lists.values())
@@ -133,7 +153,9 @@ class RuleSet:
     def summary(self) -> str:
         extra = (f" + {self.list_entries} listed network(s) from {len(self._lists)} file(s)"
                  if self._lists else "")
-        return f"{len(self)} rule(s){extra}"
+        allows = self.allow_count
+        allow = f" ({allows} allow)" if allows else ""
+        return f"{len(self)} rule(s){allow}{extra}"
 
     @classmethod
     def parse(cls, text: str, base_dir: Optional[str] = None) -> "RuleSet":
@@ -143,7 +165,12 @@ class RuleSet:
 
         `include PATH [label]` pulls in a local blocklist file (relative
         paths are taken from base_dir, normally the watchlist's folder). The
-        file is still the user's: nothing is downloaded or refreshed."""
+        file is still the user's: nothing is downloaded or refreshed.
+
+        `allow KIND VALUE [label]` is the same rule turned around: whatever it
+        matches is known and fine, so it is not reported. Without it the only
+        way to quieten a legitimate match was to delete the rule that caught
+        it, which also blinded it to everything else in its range."""
         rules: List[WatchRule] = []
         errors: List[str] = []
         notes: List[str] = []
@@ -153,6 +180,12 @@ class RuleSet:
             if not line:
                 continue
             parts = line.split()
+            allow = parts[0].lower() == ALLOW
+            if allow:
+                parts = parts[1:]
+                if not parts:
+                    errors.append(f"line {lineno}: allow rule has no kind")
+                    continue
             kind = parts[0].lower()
             if kind not in RULE_KINDS:
                 errors.append(f"line {lineno}: unknown rule kind {parts[0]!r}")
@@ -187,7 +220,7 @@ class RuleSet:
                 if bl.skipped:
                     note += f", {bl.skipped} unparseable line(s) skipped"
                 notes.append(note)
-            rules.append(WatchRule(kind, value, " ".join(parts[2:]).strip()))
+            rules.append(WatchRule(kind, value, " ".join(parts[2:]).strip(), allow))
         rs = cls(rules)
         rs.errors = errors
         rs.notes = notes
@@ -209,8 +242,8 @@ class RuleSet:
             rs.errors = [f"{path}: {e}"]
             return rs
 
-    def match(self, point: dict) -> List[str]:
-        """Labels of every rule this contact trips, in file order."""
+    def _hits(self, point: dict, allow: bool) -> List[str]:
+        """Labels of every rule of one polarity this contact trips, in file order."""
         hits: List[str] = []
         ip = str(point.get("ip", ""))
         port = str(point.get("port", ""))
@@ -226,6 +259,8 @@ class RuleSet:
             pass
 
         for idx, rule in enumerate(self.rules):
+            if rule.allow != allow:
+                continue
             val = rule.value
             hit = False
             if rule.kind == "cidr":
@@ -248,6 +283,38 @@ class RuleSet:
             if hit:
                 hits.append(rule.describe())
         return hits
+
+    def allowed(self, point: dict) -> List[str]:
+        """Labels of every allow rule this contact matches ([] if none)."""
+        if not self.allow_count:
+            return []
+        return self._hits(point, allow=True)
+
+    def match(self, point: dict) -> List[str]:
+        """Labels of every watch rule this contact trips, in file order —
+        or nothing at all when an allow rule covers it. Every caller (the
+        table, the tree, the timeline, --watch, exports) goes through here,
+        so an allow rule means the same thing everywhere."""
+        hits = self._hits(point, allow=False)
+        if hits and self.allowed(point):
+            return []
+        return hits
+
+    @staticmethod
+    def suppressible(label: str) -> bool:
+        """Can an allow rule silence this behavioural observation?
+
+        Everything except a known program running from a binary it never
+        used: that is impersonation, and `allow process sshd` would be
+        exactly the rule an impersonator benefits from. Binary integrity
+        flags (memfd, deleted, /tmp) are never passed through here at all."""
+        return "NEW BINARY FOR" not in str(label)
+
+    def filter_observations(self, point: dict, labels: List[str]) -> List[str]:
+        """The behavioural labels that survive this contact's allow rules."""
+        if not labels or not self.allowed(point):
+            return list(labels or [])
+        return [lbl for lbl in labels if not self.suppressible(lbl)]
 
 
 FIREWALL_SYNTAXES = ("nftables", "iptables", "ufw")
@@ -311,6 +378,14 @@ WATCHLIST_TEMPLATE = """# BLACK ICE watchlist — one rule per line, # starts a 
 #   process   nc
 #   host      .example.com
 #   include   firehol_level1.netset   FIREHOL L1
+#
+# Prefix any rule with `allow` to mark what it matches as known and fine —
+# no watchlist hit, no behavioural observation, no beacon report:
+#
+#   allow     cidr 10.20.0.0/16      OFFICE VPN
+#   allow     process syncthing
+#
+# Binary integrity flags and NEW BINARY observations are never suppressed.
 #
 # `include` reads a local file of IPs/CIDRs (one per line, # or ; comments),
 # relative to this folder. Download and refresh it yourself; this app never

@@ -73,6 +73,13 @@ def emit_scan_json(pass_no: int, contacts: List[dict], listeners: List[dict],
              "flags": hits}
             for c in contacts for hits in [rules.match(c)] if hits
         ],
+        # What an allow rule silenced, so a log reader can tell "nothing
+        # matched" from "matched, and the user said it is fine".
+        "allowed": [
+            {"ip": c.get("ip"), "port": c.get("port"), "proto": c.get("proto"),
+             "allow": labels}
+            for c in contacts for labels in [rules.allowed(c)] if labels
+        ],
     }
     target = stream if stream is not None else sys.stdout
     target.write(json.dumps(record, default=str) + "\n")
@@ -202,9 +209,11 @@ def run_headless(args) -> int:
     talkers = scanner.proc_io.top(5)
     if talkers:
         print("  talkers   : " + ", ".join(f"{n} {human_bytes(v)}" for n, v in talkers), file=out)
-    flagged = [r for r in rows if r.get("flags")]
+    # Not `flags`: that column also carries ✓ labels for allowed rows, and an
+    # allowed contact printed under [!] is the opposite of what allow means.
+    flagged = [r for r in rows if r.get("alerts")]
     for row in flagged:
-        print(f"  [!] {row['ip']}:{row['port']} — {row['flags']}", file=out)
+        print(f"  [!] {row['ip']}:{row['port']} — {' '.join(row['alerts'])}", file=out)
     if args.watch:
         print(f"  verdict   : exit {verdict} ("
               + {EXIT_OK: "nothing flagged",

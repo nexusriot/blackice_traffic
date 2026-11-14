@@ -54,8 +54,13 @@ class ContactAggregator:
             for flag in p.get("exe_flags") or []:
                 if flag not in row["exe_flags"]:
                     row["exe_flags"].append(flag)
-            row["flags"] = " ".join(self.rules.match(row)
-                                    + [f"✗{f}" for f in row["exe_flags"]])
+            # `alerts` is what deserves attention; `flags` is the export column,
+            # which also says which allow rule silenced a row, so a reader can
+            # tell "nothing matched" from "matched, and that is fine".
+            row["alerts"] = (self.rules.match(row)
+                             + [f"✗{f}" for f in row["exe_flags"]])
+            row["flags"] = " ".join(row["alerts"]
+                                    + [f"✓{a}" for a in self.rules.allowed(row)])
 
     def rows(self) -> List[dict]:
         return sorted(self._rows.values(), key=lambda r: (-r["hits"], r["ip"]))

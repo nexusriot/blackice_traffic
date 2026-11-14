@@ -53,9 +53,9 @@ class WatchlistDialog(QtWidgets.QDialog):
         self.header.setStyleSheet("color:#00aa44;")
 
         self.syntax = QtWidgets.QLabel(
-            "kind value [label]   ·   kinds: "
+            "[allow] kind value [label]   ·   kinds: "
             + ", ".join(RULE_KINDS)
-            + "   ·   # starts a comment")
+            + "   ·   allow = known, never flag   ·   # starts a comment")
         self.syntax.setFont(HackerFont.mono(9))
         self.syntax.setStyleSheet("color:#00aa44;")
 
@@ -284,8 +284,20 @@ class ConnectionsTab(QtWidgets.QWidget):
             row = self._rows.get(key)
             if row is None:
                 continue
-            point["watch"] = self.rules.match(point)
+            self._judge(key, point)
             self._apply_flags(row, point)
+
+    def _judge(self, key: str, point: dict):
+        """Everything the rules and detectors say about one contact, with the
+        allow rules applied last so they cover every channel at once: the
+        watchlist, the behavioural baseline and the beacon detector. The
+        beacon detector keeps measuring underneath, so deleting the allow
+        rule brings the report straight back."""
+        point["allow"] = self.rules.allowed(point)
+        point["watch"] = self.rules.match(point)
+        anomaly = self.process_baseline.judge(point) if self.process_baseline else []
+        point["anomaly"] = self.rules.filter_observations(point, anomaly)
+        point["beacon"] = None if point["allow"] else self.beacons.verdict(key)
 
     def set_baseline(self, baseline: Optional[set]):
         """Addresses seen in earlier sessions. Anything outside it is NEW.
@@ -349,7 +361,7 @@ class ConnectionsTab(QtWidgets.QWidget):
             row = self._rows.get(key)
             if row is None:
                 continue
-            point["anomaly"] = baseline.judge(point) if baseline else []
+            self._judge(key, point)
             self._apply_flags(row, point)
 
     def set_fcrdns(self, ip: str, confirmed: bool):
@@ -373,7 +385,7 @@ class ConnectionsTab(QtWidgets.QWidget):
             if row is not None and self.model.item(row, self.C_HOST) is not None:
                 self.model.item(row, self.C_HOST).setText(host)
                 before = point.get("watch") or []
-                point["watch"] = self.rules.match(point)
+                self._judge(key, point)
                 self._apply_flags(row, point)
                 if point["watch"] and not before:
                     self.alertRaised.emit(f"{point.get('ip')}:{point.get('port')}",
@@ -432,6 +444,7 @@ class ConnectionsTab(QtWidgets.QWidget):
         if point.get("new"):
             parts.append(self.FLAG_NEW)
         parts.extend(f"⚑{lbl}" for lbl in point.get("watch") or [])
+        parts.extend(f"✓{lbl}" for lbl in point.get("allow") or [])
         parts.extend(f"⚠{lbl}" for lbl in point.get("anomaly") or [])
         parts.extend(f"✗{lbl}" for lbl in point.get("exe_flags") or [])
         beacon = point.get("beacon")
@@ -505,9 +518,6 @@ class ConnectionsTab(QtWidgets.QWidget):
             # Count new socket lifetimes, never periodic refreshes of an open socket.
             if p.get("lifecycle", "opened") == "opened":
                 self.beacons.observe(key, ts)
-            point["beacon"] = self.beacons.verdict(key)
-            point["anomaly"] = (self.process_baseline.judge(point)
-                                if self.process_baseline else [])
 
             existing = self._points.get(key)
             noticed = list(existing.get("noticed", [])) if existing else []
@@ -522,7 +532,7 @@ class ConnectionsTab(QtWidgets.QWidget):
                 point["new"] = bool(self.baseline is not None
                                     and ip not in self.baseline
                                     and not is_privateish(ip))
-            point["watch"] = self.rules.match(point)
+            self._judge(key, point)
 
             # Say each thing once: a persistent contact is re-seen every
             # twenty seconds and must not re-announce itself every time.
@@ -697,6 +707,23 @@ class ConnectionsTab(QtWidgets.QWidget):
             menu.addAction(
                 f"Add {asn.split(' ')[0]} to watchlist",
                 lambda: self.watchlistAppendRequested.emit("asn", asn.split(" ")[0], ""))
+        allow = menu.addMenu("Allow — stop flagging")
+        allow.setFont(HackerFont.mono(10))
+        allow.setToolTip("Appends an allow rule to the watchlist. Watchlist hits, "
+                         "behavioural observations and beacon reports for matching "
+                         "contacts are suppressed; binary integrity flags are not.")
+        allow.addAction(
+            f"this address ({ip})",
+            lambda: self.watchlistAppendRequested.emit("allow cidr", self._host_cidr(ip), ""))
+        if asn:
+            allow.addAction(
+                f"this network ({asn.split(' ')[0]})",
+                lambda: self.watchlistAppendRequested.emit("allow asn", asn.split(" ")[0], ""))
+        process = str(point.get("process", "") or "")
+        if process and " " not in process:
+            allow.addAction(
+                f"this program ({process})",
+                lambda: self.watchlistAppendRequested.emit("allow process", process, ""))
         menu.addSeparator()
         rules = menu.addMenu("Copy firewall rule")
         rules.setFont(HackerFont.mono(10))
