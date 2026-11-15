@@ -10,9 +10,11 @@ from PyQt6.QtCore import Qt
 
 from blackice.core import geo
 from blackice import APP_BUILD, APP_NAME, APP_VERSION
-from blackice.core.detect import ProcessBaseline, SocketHealthMonitor
+from blackice.core.detect import ParentageBaseline, ProcessBaseline, SocketHealthMonitor, UploadMonitor
 from blackice.core.proctraffic import attribution_summary
 from blackice.core.rules import RuleSet, WATCHLIST_TEMPLATE, default_watchlist_path
+from blackice.core.dnswatch import DnsMonitor, DomainCache
+from blackice.core.sockevents import SocketEventMonitor
 from blackice.core.store import SessionStore
 from blackice.core.util import EXPOSURE_WORLD, is_notable_listener, is_virtual_nic, resource_path
 from blackice.ui.config import AppConfig
@@ -25,7 +27,7 @@ from blackice.ui.map_tab import HAVE_WEBENGINE, MapTab, QtWebEngineWidgets
 from blackice.ui.stats_tab import StatsTab
 from blackice.ui.theme import HackerFont, tray_icon
 from blackice.ui.widgets import MonitoringHealthIndicator
-from blackice.ui.workers import ConnScanner, RDnsResolver, StoreWriter, TrafficPoller
+from blackice.ui.workers import ConnScanner, RDnsResolver, StoreWriter, ThreadBridge, TrafficPoller
 
 
 class MainWindow(QtWidgets.QMainWindow):
@@ -136,8 +138,26 @@ class MainWindow(QtWidgets.QMainWindow):
         self.scanner.listeners.connect(self.procs.set_listeners)
         self.scanner.event.connect(self.dash.set_event)
         self.scanner.procIo.connect(self.stats.set_proc_io)
+        self.scanner.procIo.connect(self._on_proc_io)
+        self._proc_bytes_seen: Dict[str, Tuple[int, int]] = {}
+        self.uploads = UploadMonitor()
         self.scanner.peerIo.connect(self.conns.set_peer_io)
         self.scanner.peerIo.connect(self._on_peer_io)
+        # Names programs actually looked up (systemd-resolved; root only) and
+        # sockets that lived between two scans (kernel close events).
+        self.domains = DomainCache()
+        self.dns_bridge = ThreadBridge(self)
+        self.dns_bridge.pair.connect(self.conns.set_domain)
+        self.dns_bridge.text.connect(self._on_dns_state)
+        self.dns = DnsMonitor(self.domains, on_answer=self.dns_bridge.emit_pair,
+                              on_state=self.dns_bridge.emit_text)
+        self.scanner.domains = self.domains
+        self.sock_events = SocketEventMonitor()
+        self.scanner.events = self.sock_events
+        if os.environ.get("BLACKICE_NO_MONITORS") != "1":
+            self.dns.start()
+            self.sock_events.start()
+        self.dash.set_status("CLOSE EVENTS", "ss -E" if SocketEventMonitor.available() else "OFF")
         self.scanner.start()
 
         self.dash.set_status("GEOIP", (
@@ -443,6 +463,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.store.close()
             self.conns.set_baseline(None)
             self.conns.set_process_baseline(None)
+            self.conns.set_parentage_baseline(None)
+            self.uploads = UploadMonitor()
             self.dash.set_status("HISTORY", "OFF")
             self.history.set_store(self.store)
             self.map.set_store(self.store)
@@ -458,6 +480,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.conns.set_baseline(self.store.baseline)
         profiles = ProcessBaseline(self.store.process_profiles())
         self.conns.set_process_baseline(profiles)
+        parentage = ParentageBaseline(self.store.parent_profiles())
+        self.conns.set_parentage_baseline(parentage)
+        self.uploads = UploadMonitor(self.store.upload_profiles())
         contacts, samples = self.store.counts()
         learned = sum(1 for name in profiles.profiles if profiles.knows(name))
         self.dash.set_event(
@@ -651,6 +676,37 @@ class MainWindow(QtWidgets.QMainWindow):
         self._sample_n = 0
         self._sample_flushed = now
 
+    @staticmethod
+    def _deltas(totals, seen):
+        """Since-startup totals -> increments since the last call."""
+        deltas = {}
+        for key, (rx, tx) in (totals or {}).items():
+            prev_rx, prev_tx = seen.get(key, (0, 0))
+            d_rx, d_tx = max(0, int(rx) - prev_rx), max(0, int(tx) - prev_tx)
+            if d_rx or d_tx:
+                deltas[key] = (d_rx, d_tx)
+        return deltas, {k: (int(rx), int(tx)) for k, (rx, tx) in (totals or {}).items()}
+
+    def _on_dns_state(self, state: str):
+        self.dash.set_status("DNS NAMES", "resolved" if state == "live" else "OFF")
+        if state == "live":
+            self.dash.set_event("[*] DNS names online — contacts show the name that was looked up")
+        elif state.startswith("unavailable"):
+            self.dash.set_event(f"[*] DNS names {state} — the Host column shows PTR names only")
+
+    def _on_proc_io(self, totals: Dict[str, Tuple[int, int]]):
+        """Per-program hourly uploads: recorded for the baseline, and judged
+        against it. Reported, not alarmed: a backup job is a big upload too."""
+        deltas, self._proc_bytes_seen = self._deltas(totals, self._proc_bytes_seen)
+        if not deltas or not self.store.enabled:
+            return
+        now = time.time()
+        self.writer.submit("record_process_bytes", deltas, now)
+        for finding in self.uploads.feed(deltas, now):
+            if self.conns.rules.allowed({"process": finding["process"]}):
+                continue
+            self.dash.set_event(f"[~] {finding['label']}")
+
     def _on_peer_io(self, totals: Dict[str, Tuple[int, int]]):
         """Turn the scanner's since-startup byte totals into increments for
         the history database, so a restart neither loses nor double-counts."""
@@ -803,6 +859,8 @@ class MainWindow(QtWidgets.QMainWindow):
                              (self.scanner, self.scanner.stop),
                              (self.rdns, self.rdns.stop)):
             self._shutdown_thread(thread, stop)
+        for monitor in (self.dns, self.sock_events):
+            monitor.stop()
         # Last: whatever the scanner handed over before stopping gets written.
         self.writer.drain()
         self._shutdown_thread(self.writer, self.writer.stop)

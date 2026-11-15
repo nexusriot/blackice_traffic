@@ -96,6 +96,23 @@ def resolve_my_location() -> Tuple[Optional[float], Optional[float], str]:
     return lat, lon, label
 
 
+#: the source checkout (or PyInstaller bundle) root: blackice/core/geo.py -> ../..
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def close_databases():
+    """Drop any loaded readers (tests, or before loading different files)."""
+    global _geoip_reader, _asn_reader, HAVE_ASN
+    for reader in (_geoip_reader, _asn_reader):
+        try:
+            if reader is not None:
+                reader.close()
+        except Exception:
+            pass
+    _geoip_reader = _asn_reader = None
+    HAVE_ASN = False
+
+
 def init_geoip():
     global _geoip_reader
     if not HAVE_GEOIP:
@@ -106,7 +123,7 @@ def init_geoip():
         candidates.append(db)
     candidates += [
         "./GeoLite2-City.mmdb",
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "GeoLite2-City.mmdb"),
+        os.path.join(_PROJECT_ROOT, "GeoLite2-City.mmdb"),
         os.path.join(os.path.dirname(os.path.abspath(sys.executable)), "GeoLite2-City.mmdb"),
         "/usr/lib/blackice_traffic/GeoLite2-City.mmdb",
         "/usr/share/blackice_traffic/GeoLite2-City.mmdb",
@@ -131,7 +148,7 @@ def init_asn():
         candidates.append(db)
     candidates += [
         "./GeoLite2-ASN.mmdb",
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "GeoLite2-ASN.mmdb"),
+        os.path.join(_PROJECT_ROOT, "GeoLite2-ASN.mmdb"),
         os.path.join(os.path.dirname(os.path.abspath(sys.executable)), "GeoLite2-ASN.mmdb"),
         "/usr/lib/blackice_traffic/GeoLite2-ASN.mmdb",
         "/usr/share/blackice_traffic/GeoLite2-ASN.mmdb",

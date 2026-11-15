@@ -12,10 +12,11 @@ import uuid
 from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("BLACKICE_NO_MONITORS", "1")  # no resolvectl/ss -E per test window
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from PyQt6 import QtWidgets  # noqa: E402
+from PyQt6 import QtCore, QtWidgets  # noqa: E402
 
 from blackice.core import geo, timeline  # noqa: E402
 from blackice.core.proctree import UNATTRIBUTED_NAME, ancestry, build_process_tree, walk  # noqa: E402
@@ -27,7 +28,7 @@ from blackice.ui.map_tab import MapTab  # noqa: E402
 from blackice.ui.proctree_tab import ProcessTreeTab  # noqa: E402
 from blackice.ui.workers import StoreWriter  # noqa: E402
 
-_app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+_app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([sys.argv[0]])
 
 
 class TempDir(unittest.TestCase):
@@ -547,6 +548,14 @@ class TestTimelineAndReplayUi(TempDir):
         self.assertEqual(tab.replay_slider.value(), tab.SLIDER_STEPS)
         self.assertFalse(tab._replay_timer.isActive())
         tab.deleteLater()
+
+
+def tearDownModule():
+    # Widgets released with deleteLater() are only destroyed by a running
+    # event loop, and a QWebEnginePage (MAP tab) that outlives its profile
+    # crashes the interpreter at exit, failing the run after "OK".
+    _app.processEvents()
+    _app.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
 
 
 if __name__ == "__main__":

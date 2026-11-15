@@ -30,6 +30,17 @@ class ConnPoint:
     lifecycle: str = ""
     #: executable_flags() for the owning process: memfd, deleted, scratch dir
     exe_flags: List[str] = field(default_factory=list)
+    #: name of the process that started the owner, and the chain above it
+    #: ("systemd>nginx>sh>curl", nearest last) — filled when the scanner
+    #: collects the process table
+    parent: str = ""
+    lineage: str = ""
+    #: the name this machine resolved to reach the address (systemd-resolved
+    #: monitor), as opposed to `host`, the address's own PTR record
+    domain: str = ""
+    #: "event" for a socket only seen through a kernel close event (ss -E),
+    #: never by a scan
+    source: str = ""
 
 
 @dataclass

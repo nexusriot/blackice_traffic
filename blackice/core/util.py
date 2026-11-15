@@ -361,3 +361,12 @@ def resource_path(*names: str) -> Optional[str]:
                 if os.path.exists(cand):
                     return cand
     return None
+
+
+def line_buffered(command):
+    """Prefix `stdbuf -oL` when available: into a pipe, ss and resolvectl
+    block-buffer their output, so events would arrive kilobytes late."""
+    import shutil
+    command = list(command)
+    stdbuf = shutil.which("stdbuf")
+    return [stdbuf, "-oL"] + command if stdbuf else command

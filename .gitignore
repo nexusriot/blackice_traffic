@@ -6,6 +6,9 @@ __pycache__/
 # Tool caches and local agent/editor state
 .ruff_cache/
 .pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
 .serena/
 .vscode/
 .idea/

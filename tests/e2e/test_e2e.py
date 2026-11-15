@@ -215,6 +215,178 @@ class TestListenerDiffOverRealSockets(E2ECase):
         self.assertEqual([l["port"] for l in closed], [6379])
 
 
+#: A public-looking address for the GeoIP path. The 203.0.113.0/24 PEER is a
+#: documentation range, which the app classifies as non-public and never looks
+#: up. Parked on lo in the private namespace, so nothing leaves the container.
+GEO_PEER = "77.88.8.8"
+
+
+def _have_geo_peer() -> bool:
+    if not HAVE_PEER:
+        return False
+    subprocess.run(["ip", "addr", "add", f"{GEO_PEER}/32", "dev", "lo"],
+                   capture_output=True, check=False, timeout=10)
+    out = subprocess.run(["ip", "-o", "addr", "show", "dev", "lo"],
+                         capture_output=True, text=True, timeout=10).stdout
+    return GEO_PEER in out
+
+
+@requires_container
+class TestGeoipEndToEnd(E2ECase):
+    """Real geoip2 reader, a synthetic GeoLite2 City/ASN pair written by
+    tests/mmdb_writer.py, real sockets, the real CLI. Nothing mocked."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+        from mmdb_writer import write_fixture
+        cls.dir = tempfile.mkdtemp(prefix="blackice-geo-")
+        cls.city, cls.asn = write_fixture(os.path.join(cls.dir, "GeoLite2-City.mmdb"),
+                                          os.path.join(cls.dir, "GeoLite2-ASN.mmdb"))
+        cls.have_peer = _have_geo_peer()
+
+    def _env(self):
+        home = tempfile.mkdtemp(prefix="blackice-e2e-")
+        return home, dict(os.environ, HOME=home, GEOIP_DB=self.city, ASN_DB=self.asn)
+
+    def test_selftest_reports_both_databases(self):
+        _home, env = self._env()
+        proc = subprocess.run([sys.executable, APP, "--selftest"], capture_output=True,
+                              text=True, timeout=60, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("city db loaded, asn db loaded", proc.stdout)
+
+    def test_a_real_connection_is_located_and_trips_country_and_asn_rules(self):
+        if not self.have_peer:
+            self.skipTest("needs NET_ADMIN to park a public-looking address on lo")
+        server = self.sockets.listen(8443, host=GEO_PEER)
+        self.sockets.connect(GEO_PEER, 8443)
+        self.sockets.accept(server)
+        home, env = self._env()
+        wl = os.path.join(home, "watchlist.txt")
+        with open(wl, "w", encoding="utf-8") as f:
+            f.write("country RU RU-ROUTE\nasn AS13238 YANDEX-NET\n")
+        proc = subprocess.run(
+            [sys.executable, APP, "--json", "--watch", "--duration", "1", "--interval", "0.5",
+             "--watchlist", wl], capture_output=True, text=True, timeout=60, env=env)
+        self.assertEqual(proc.returncode, 3, proc.stderr)
+        records = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        contacts = [c for r in records for c in r["contacts"] if c["ip"] == GEO_PEER]
+        self.assertTrue(contacts, proc.stdout[:2000])
+        contact = contacts[0]
+        self.assertEqual(contact["country"], "RU")
+        self.assertEqual(contact["asn"], "AS13238 YANDEX")
+        self.assertAlmostEqual(contact["lat"], 55.755, places=3)
+        self.assertEqual(contact["location"], "Moscow Moscow Region RU")
+        flags = {tuple(f["flags"]) for r in records for f in r["flagged"] if f["ip"] == GEO_PEER}
+        self.assertIn(("RU-ROUTE", "YANDEX-NET"), flags)
+
+    def test_the_window_maps_a_located_contact(self):
+        if not self.have_peer:
+            self.skipTest("needs NET_ADMIN to park a public-looking address on lo")
+        from blackice.core import geo
+        server = self.sockets.listen(8444, host=GEO_PEER)
+        self.sockets.connect(GEO_PEER, 8444)
+        self.sockets.accept(server)
+        geo.close_databases()
+        old = {k: os.environ.get(k) for k in ("GEOIP_DB", "ASN_DB")}
+        os.environ.update(GEOIP_DB=self.city, ASN_DB=self.asn)
+        try:
+            geo.init_geoip()
+            geo.init_asn()
+            scanner = bit.SocketScanner()
+            points, _l, _s = scanner.scan()
+            point = next(p for p in points if p.ip == GEO_PEER)
+            self.assertEqual((point.country, point.asn), ("RU", "AS13238 YANDEX"))
+            world = bit.WorldMapWidget()
+            world.set_points([point.__dict__])
+            self.assertEqual(world.point_count(), 1)
+            world.deleteLater()
+        finally:
+            geo.close_databases()
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
+@requires_container
+@requires_peer
+class TestCloseEventsEndToEnd(E2ECase):
+    """`ss -E` against real sockets: connections that open and close between
+    two scans must still reach the scanner."""
+
+    def test_a_connection_between_scans_is_reported(self):
+        monitor = bit.SocketEventMonitor()
+        monitor.start()
+        self.addCleanup(monitor.stop)
+        time.sleep(0.5)
+        scanner = bit.SocketScanner()
+        scanner.events = monitor
+        scanner.scan()
+        server = self.sockets.listen(7070, host=PEER)
+        client = self.sockets.connect(PEER, 7070)
+        conn = self.sockets.accept(server)
+        client.sendall(b"x" * 1000)
+        conn.recv(1000)
+        self.sockets.close(client)
+        self.sockets.close(conn)
+        refused = socket.socket()
+        try:
+            refused.connect((PEER, 7071))  # nothing listens: refused
+        except OSError:
+            pass
+        refused.close()
+        deadline = time.time() + 5
+        seen = set()
+        while time.time() < deadline and not {7070, 7071} <= seen:
+            time.sleep(0.3)
+            points, _l, _s = scanner.scan()
+            seen |= {p.port for p in points if p.source == "event" and p.ip == PEER}
+        if not seen:
+            self.skipTest(f"no sock_diag destroy events in this kernel/container ({monitor.state})")
+        # 7071 (refused) is not asserted: against an address on this host the
+        # refusal is decided locally and no teardown event is emitted. Against
+        # a real remote peer refused and timed-out attempts do show up.
+        self.assertIn(7070, seen)
+
+
+@requires_container
+@requires_peer
+class TestParentageEndToEnd(E2ECase):
+    """A real process tree: a program named nginx starts a shell, the shell
+    starts a client that connects out. The scanner must see the lineage and
+    the CLI must call it out."""
+
+    def test_a_shell_under_a_service_is_reported(self):
+        tmp = tempfile.mkdtemp(prefix="blackice-tree-")
+        fake_nginx = os.path.join(tmp, "nginx")
+        subprocess.run(["cp", sys.executable, fake_nginx], check=True)
+        server = self.sockets.listen(7080, host=PEER)
+        client = (f"import socket,time;s=socket.create_connection(('{PEER}',7080));time.sleep(8)")
+        # `; true` keeps sh from exec'ing straight into python
+        tree = subprocess.Popen([fake_nginx, "-c",
+                                 f"import subprocess;subprocess.run(['sh','-c',\"{sys.executable} -c \\\"{client}\\\"; true\"])"])
+        self.addCleanup(lambda: (tree.kill(), tree.wait()))
+        self.sockets.accept(server)
+        scanner = bit.SocketScanner()
+        scanner.collect_processes = True
+        points, _l, _s = scanner.scan()
+        mine = [p for p in points if p.ip == PEER and p.port == 7080]
+        self.assertTrue(mine, [p.__dict__ for p in points])
+        lineage = bit.lineage_names(mine[0].lineage)
+        self.assertEqual(lineage[-3:-1], ["nginx", "sh"], mine[0].lineage)
+        self.assertEqual(bit.shell_under_service(mine[0].lineage), ["SHELL UNDER nginx"])
+        home = tempfile.mkdtemp(prefix="blackice-e2e-")
+        watchlist = os.path.join(home, "watchlist.txt")
+        open(watchlist, "w").close()
+        proc = subprocess.run([sys.executable, APP, "--watch", "--duration", "1", "--interval", "0.5",
+                               "--watchlist", watchlist],
+                              capture_output=True, text=True, timeout=60, env=dict(os.environ, HOME=home))
+        self.assertIn("[~] PARENTAGE  SHELL UNDER nginx", proc.stdout, proc.stdout + proc.stderr)
+
+
 @requires_container
 class TestScanCostBenchmark(E2ECase):
     """Sockets per scan against CPU per scan, on a real socket table.

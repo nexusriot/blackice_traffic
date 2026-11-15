@@ -5,13 +5,14 @@ import time
 from typing import Dict, List, Optional
 
 
+from blackice.core.detect import shell_under_service
 from blackice.core.rules import RuleSet
 from blackice.core.util import csv_safe, port_service
 
 
 CONTACT_FIELDS = ["first_seen", "last_seen", "proto", "state", "ip", "host",
                   "port", "service", "location", "country", "process", "asn",
-                  "hits", "flags"]
+                  "domain", "lineage", "hits", "flags"]
 
 
 class ContactAggregator:
@@ -40,13 +41,15 @@ class ContactAggregator:
                     "port": port, "service": port_service(port),
                     "location": p.get("location", ""), "country": p.get("country", ""),
                     "process": p.get("process", ""), "asn": p.get("asn", ""),
-                    "hits": 1, "exe_flags": [],
+                    "hits": 1, "exe_flags": [], "observations": [],
+                    "lineage": p.get("lineage", ""), "domain": p.get("domain", ""),
                 }
                 self._rows[key] = row
             else:
                 row["last_seen"] = ts
                 row["hits"] += 1
-                for field in ("state", "host", "location", "country", "process", "asn"):
+                for field in ("state", "host", "location", "country", "process", "asn",
+                              "lineage", "domain"):
                     if p.get(field):
                         row[field] = p[field]
             # Sticky: a binary seen running from /tmp once stays reported
@@ -57,8 +60,12 @@ class ContactAggregator:
             # `alerts` is what deserves attention; `flags` is the export column,
             # which also says which allow rule silenced a row, so a reader can
             # tell "nothing matched" from "matched, and that is fine".
+            for label in shell_under_service(p.get("lineage")):
+                if label not in row["observations"]:
+                    row["observations"].append(label)
             row["alerts"] = (self.rules.match(row)
-                             + [f"✗{f}" for f in row["exe_flags"]])
+                             + [f"✗{f}" for f in row["exe_flags"]]
+                             + [f"⚠{o}" for o in row["observations"]])
             row["flags"] = " ".join(row["alerts"]
                                     + [f"✓{a}" for a in self.rules.allowed(row)])
 

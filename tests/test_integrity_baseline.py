@@ -10,6 +10,7 @@ import time
 import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("BLACKICE_NO_MONITORS", "1")  # no resolvectl/ss -E per test window
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from PyQt6 import QtWidgets  # noqa: E402

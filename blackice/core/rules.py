@@ -250,7 +250,8 @@ class RuleSet:
         asn = str(point.get("asn", "")).upper()
         country = str(point.get("country", "")).upper()
         process = str(point.get("process", "")).lower()
-        host = str(point.get("host", "")).lower()
+        # `host` rules match the PTR name and the name the program looked up
+        host = " ".join(str(point.get(k, "") or "") for k in ("host", "domain")).lower().strip()
 
         parsed = None
         try:
@@ -307,8 +308,13 @@ class RuleSet:
         Everything except a known program running from a binary it never
         used: that is impersonation, and `allow process sshd` would be
         exactly the rule an impersonator benefits from. Binary integrity
-        flags (memfd, deleted, /tmp) are never passed through here at all."""
-        return "NEW BINARY FOR" not in str(label)
+        flags (memfd, deleted, /tmp) are never passed through here at all.
+
+        A shell under a network service is the same kind of signal: the rule
+        that would silence it (`allow process curl`, `allow process nginx`)
+        is written for some other reason, and a web shell would ride on it."""
+        label = str(label)
+        return "NEW BINARY FOR" not in label and not label.startswith("SHELL UNDER")
 
     def filter_observations(self, point: dict, labels: List[str]) -> List[str]:
         """The behavioural labels that survive this contact's allow rules."""

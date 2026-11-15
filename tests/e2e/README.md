@@ -54,12 +54,21 @@ them back out of `/proc` and `ss`.
   a per-socket ceiling and a linear-growth check (the soft fd limit is raised
   to fit; the unprivileged pass benchmarks the loopback-only path)
 
+- **GeoIP / ASN** against a synthetic GeoLite2 City/ASN pair written by
+  `tests/mmdb_writer.py`: `--selftest` loading both, a real connection located,
+  mapped and tripping `country`/`asn` rules (`--watch` exit 3)
+- **close events**: a connection that opens and closes between two scans reaches
+  the scanner through `ss -E`
+- **parentage**: a program named `nginx` starts `sh`, which starts a client; the
+  lineage is read from `/proc` and `--watch` prints `SHELL UNDER nginx`
+
 ## What it does not cover, and why
+
+- **Domain names** — there is no systemd-resolved in the container; the monitor
+  parser is unit-tested against fixtures of its JSON.
 
 - **Beacon detection** — needs 7 sightings ≥45s apart, so a faithful test would
   run for six minutes. It stays a unit test over synthetic timestamps.
-- **GeoIP / ASN** — the MaxMind databases are not redistributable. A synthetic
-  `.mmdb` would make this testable; until then the geo path is unit-tested.
 - **Online geolocation and OSM tiles** — they are network calls by definition,
   and `--network none` is the point. Leaflet itself is vendored and unit-tested.
 - **The system tray and `QtWebEngine`** — no tray in a container, and WebEngine

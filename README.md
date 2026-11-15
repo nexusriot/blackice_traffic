@@ -17,8 +17,8 @@ WARNING: this __not__ a hack tool, just a educational project made just 4fun
 ---
 ## Features
 
-Current release: **0.18.1** — process tree, history timeline, map replay, local blocklists, and a package split
-(Qt-free core, background history writes, versioned database schema).
+Current release: **0.19.1** — unusual parentage, upload signals, the domain names programs looked up,
+connections that live between two scans (kernel close events), and GeoIP tested end to end.
 
 - Old‑school **BLACK ICE / cyberpunk** interface  :) 
 - Live RX/TX bandwidth (per interface or total)  
@@ -82,6 +82,24 @@ Current release: **0.18.1** — process tree, history timeline, map replay, loca
   mount under `/tmp/.mount_*` is exempt
 - **Beacon detection** — endpoints contacted on a metronome are reported with their
   measured period and jitter
+- **Connections between scans** — `ss -E` streams the kernel's own socket-teardown events,
+  unprivileged, so a connection that opens and closes inside one scan interval still
+  becomes a contact (state `CLOSED`) and a beacon sighting stamped with the moment it
+  closed. That includes refused and timed-out attempts — a beacon to a dead server
+- **Unusual parentage** — every contact carries the chain of processes that started its
+  owner (CONTACTS tooltip, PROCS tab, `lineage` in exports). A shell anywhere under a
+  network service (`nginx → sh → curl`, `postgres → sh`) is flagged `⚠SHELL UNDER nginx`
+  on sight, history or not. With history on, the app also learns who normally starts
+  each program and flags `⚠NEW PARENT nginx>curl` once a program has been seen starting
+  10 times
+- **Upload signals** — with history on, each program's TCP upload is recorded per clock
+  hour; one sending 5× its usual hour (and over 20 MB) is reported in the event log. A
+  single endpoint that has received over 10 MB and is NEW, or new for its program, is
+  flagged `⚠UPLOAD TO NEW DESTINATION` as the bytes arrive
+- **Domain names that were looked up** — run as root, the app follows systemd-resolved's
+  query monitor and shows the name the program asked for (`updates.example.com`) in the
+  Host column instead of the CDN's PTR record, which moves to the tooltip. `host` rules
+  match either name. Unprivileged, resolved refuses the monitor and the app says so
 - **Connection lifecycles** — tracks individual local/remote socket pairs through
   first observation, continued activity, and disappearance. Newly observed lifetimes
   feed beacon detection; persistent sockets and the startup snapshot do not.
@@ -191,8 +209,9 @@ or export is written for a failed scan. An absent default watchlist is allowed.
 The GUI retains its last valid socket snapshot on scan failure and logs the error.
 
 `--watch` exit codes: `0` nothing flagged, `2` error, `3` watchlist hit, `4` a sensitive
-port became reachable from any interface. Executable integrity findings are printed
-(`[~] INTEGRITY`, and sent with `--notify`) once per process but do not change the exit code. An exposure outranks a watchlist hit — a port
+port became reachable from any interface. Executable integrity findings (`[~] INTEGRITY`)
+and shells under network services (`[~] PARENTAGE`) are printed, and sent with `--notify`,
+once per process, but do not change the exit code. An exposure outranks a watchlist hit — a port
 that just opened to the world is news about this machine, not about a list.
 
 | flag | meaning |
@@ -218,6 +237,9 @@ that just opened to the world is news about this machine, not about a list.
 | `⚠AS… NEW FOR <proc>` | outside this program's learned habits |
 | `⚠<path> NEW BINARY FOR <proc>` | a known program name running from a binary it never used before |
 | `✗EXE IN MEMORY (memfd)` / `✗EXE DELETED` / `✗EXE IN /tmp` | where the owning process runs from is suspicious |
+| `⚠SHELL UNDER nginx` | a shell sits between a network service and this socket's owner |
+| `⚠NEW PARENT cron>curl` | this program was started by something that never started it before |
+| `⚠UPLOAD TO NEW DESTINATION 12 MB` | a large upload to an address or network never used before |
 | `◷BEACON ~300s ±2s ×14` | contacted on a regular timer |
 | `?PTR` | the hostname does not resolve back to this address |
 | `✓LABEL` | covered by an allow rule — watchlist, behavioural and beacon flags suppressed |
@@ -433,6 +455,14 @@ byte, drives `--watch` to each of its exit codes off real port changes, and chec
 history and config survive a `SIGKILL`. It runs twice — once as root and once as
 `nobody` — because the process-attribution story differs between them.
 
+GeoIP and ASN are tested for real too: `tests/mmdb_writer.py` writes a genuine MaxMind DB
+(search tree, data section, metadata) that the real `geoip2`/`maxminddb` readers open —
+both the C extension and the pure-Python reader — so a real connection to a parked
+"Moscow" address is located, mapped and trips `country`/`asn` rules for `--watch` exit 3.
+The suite also checks close events (a connection that lives between two scans) and
+parentage (a program named `nginx` starting `sh` starting a client) against real
+processes and sockets.
+
 It also benchmarks the scanner: 50, 200 and 800 real TCP connections, CPU per scan
 printed per size, with a loose per-socket ceiling and a check that cost grows no faster
 than linearly. On a laptop the full scan path costs about 0.04 ms of CPU per socket.
@@ -460,8 +490,27 @@ nothing else. In particular this tool does **not** capture packets — everythin
 shows comes from the kernel socket table via psutil, plus `ss` for per-process byte
 counters. It does not filter, block or shape traffic. Per-process bytes are TCP
 only (`tcp_info` has no UDP equivalent), sockets owned by other users are counted
-under *(other users)* unless you are root, and a socket that opens and closes
-between two scans is missed.
+under *(other users)* unless you are root.
+
+A socket that opens and closes between two scans is caught by `ss -E` close events, with
+limits measured rather than assumed: TCP teardowns arrive with their peer address
+(completed, refused and timed-out connections alike); UDP teardowns usually arrive with
+the address already cleared and are skipped; a refusal decided on this host (a local
+address) produces no event. The owning program is gone by the time the event is read, so
+it is named only when a scan saw the same local socket earlier — otherwise the contact
+is unattributed.
+
+Domain names come from systemd-resolved's monitor socket, which is root-only on stock
+systemd; the parser follows the systemd 255 varlink schema and is tested against
+fixtures of it, not against a live monitor. Other resolvers (a local dnsmasq, DoH in the
+browser) bypass resolved and are not seen.
+
+Parentage needs the process table: unprivileged, other users' processes have no
+visible parents and are not judged. Programs that legitimately run shells under a
+server (CGI scripts) will keep reporting `SHELL UNDER`; like NEW BINARY and the
+integrity flags it cannot be silenced by an allow rule, because the rules that would
+silence it are written for other reasons and a web shell would ride on them. Upload
+signals count TCP only, need history, and judge a program after 12 recorded hours.
 
 The firewall rules in the right-click menu are generated as **text on your clipboard**
 and nothing more. This tool reports; it does not touch the network, and the gap between

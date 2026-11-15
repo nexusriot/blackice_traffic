@@ -5,6 +5,7 @@ from typing import Dict, List, Optional, Set
 from PyQt6 import QtCore, QtGui, QtWidgets
 from PyQt6.QtCore import Qt
 
+from blackice.core.detect import shell_under_service
 from blackice.core.proctree import UNATTRIBUTED_PID, build_process_tree
 from blackice.core.rules import RuleSet
 from blackice.core.util import _stamp, port_service
@@ -150,11 +151,22 @@ class ProcessTreeTab(QtWidgets.QWidget):
         return flags
 
     def _node_flags(self, node: dict) -> List[str]:
-        return [f"✗{lbl}" for lbl in node["exe_flags"]]
+        return ([f"✗{lbl}" for lbl in node["exe_flags"]]
+                + [f"⚠{lbl}" for lbl in node.get("observations") or []])
+
+    @staticmethod
+    def _mark_lineage(nodes: List[dict], chain: List[str] = ()):
+        """Give every node the observations its ancestry earns it — today,
+        a shell somewhere under a network service."""
+        for node in nodes:
+            names = list(chain) + [node["name"]]
+            node["observations"] = shell_under_service(names) if node["pid"] else []
+            ProcessTreeTab._mark_lineage(node["children"], names)
 
     def _flagged(self, node: dict) -> bool:
         """This process, or anything under it, carries a flag."""
-        if node["exe_flags"] or any(self._socket_flags(s) for s in node["sockets"]):
+        if (node["exe_flags"] or node.get("observations")
+                or any(self._socket_flags(s) for s in node["sockets"])):
             return True
         return any(self._flagged(c) for c in node["children"])
 
@@ -168,13 +180,14 @@ class ProcessTreeTab(QtWidgets.QWidget):
     def _visible(self, node: dict, needle: str, flagged_only: bool) -> bool:
         if any(self._visible(c, needle, flagged_only) for c in node["children"]):
             return True
-        if flagged_only and not (node["exe_flags"]
+        if flagged_only and not (node["exe_flags"] or node.get("observations")
                                  or any(self._socket_flags(s) for s in node["sockets"])):
             return False
         return not needle or self._matches(node, needle)
 
     def rebuild(self):
         roots = build_process_tree(self._processes, self._sockets, self._listeners)
+        self._mark_lineage(roots)
         needle = self.filter.text().strip().lower()
         flagged_only = self.flagged_only.isChecked()
         bar = self.tree.verticalScrollBar()
@@ -207,7 +220,7 @@ class ProcessTreeTab(QtWidgets.QWidget):
             if node["exe_flags"]:
                 tip.append("binary integrity: " + ", ".join(node["exe_flags"]))
             item.setToolTip(self.C_NAME, "\n".join(tip))
-            colour = AMBER if node["exe_flags"] else (PHOSPHOR if count or listen else PHOSPHOR_DIM)
+            colour = AMBER if node["exe_flags"] or node["observations"] else (PHOSPHOR if count or listen else PHOSPHOR_DIM)
             for col in range(len(self.COLS)):
                 item.setForeground(col, QtGui.QBrush(colour))
             for child in node["children"]:

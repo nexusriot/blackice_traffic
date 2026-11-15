@@ -27,7 +27,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # are deliberately absent: the first drags in Chromium for a tab these tests
 # do not exercise, and the other two have nothing to do without a MaxMind
 # database or a build.
-RUN pip install --no-cache-dir psutil==7.1.3 PyQt6==6.7.1
+RUN pip install --no-cache-dir psutil==7.1.3 PyQt6==6.7.1 geoip2==5.2.0
 
 ENV QT_QPA_PLATFORM=offscreen \
     PYTHONDONTWRITEBYTECODE=1 \

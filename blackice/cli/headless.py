@@ -1,5 +1,6 @@
 """--headless, --json and --watch."""
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -8,6 +9,9 @@ from typing import Dict, List, Optional, Tuple
 
 
 from blackice import APP_NAME, APP_VERSION
+from blackice.core.detect import shell_under_service
+from blackice.core.dnswatch import DnsMonitor, DomainCache
+from blackice.core.sockevents import SocketEventMonitor
 from blackice.core.aggregate import ContactAggregator, write_contacts_csv, write_contacts_json
 from blackice.core.rdns import reverse_lookup
 from blackice.core.rules import RuleSet, default_watchlist_path
@@ -127,6 +131,16 @@ def _integrity_report(contacts: List[dict], seen: set, want_notify: bool, out):
             print(f"  [~] INTEGRITY  {line}", file=out)
             if want_notify:
                 notify(f"{APP_NAME}: suspicious binary", line)
+        for label in shell_under_service(contact.get("lineage")):
+            signature = (contact.get("pid"), contact.get("process_started"), label)
+            if signature in seen:
+                continue
+            seen.add(signature)
+            line = (f"{label} — {str(contact.get('lineage')).replace('>', ' → ')}"
+                    f" pid {contact.get('pid') or '?'} → {contact.get('ip')}:{contact.get('port')}")
+            print(f"  [~] PARENTAGE  {line}", file=out)
+            if want_notify:
+                notify(f"{APP_NAME}: shell under a network service", line)
 
 
 def run_headless(args) -> int:
@@ -142,6 +156,20 @@ def run_headless(args) -> int:
         return EXIT_ERROR
 
     scanner = SocketScanner(interval=args.interval)
+    # Lineage is what the parentage check reads; cheap next to the scan itself.
+    scanner.collect_processes = True
+    # Sockets that live between two scans, and the names programs looked up.
+    # Both degrade to "unavailable" on their own; neither can fail a run.
+    domains = DomainCache()
+    dns = DnsMonitor(domains)
+    events = SocketEventMonitor()
+    monitors = []
+    if os.environ.get("BLACKICE_NO_MONITORS") != "1":
+        scanner.domains, scanner.events = domains, events
+        monitors = [dns, events]
+        for monitor in monitors:
+            monitor.start()
+        time.sleep(0.2)  # let `ss -E` subscribe before the first scan
     agg = ContactAggregator(rules)
     listeners: List[dict] = []
     states: Dict[str, int] = {}
@@ -199,6 +227,9 @@ def run_headless(args) -> int:
                        else min(args.interval, max(0.0, deadline - time.time())))
     except KeyboardInterrupt:
         print("  interrupted", file=out)
+    finally:
+        for monitor in monitors:
+            monitor.stop()
 
     rows = agg.rows()
     world = [l for l in listeners if l.get("exposure") == EXPOSURE_WORLD]
@@ -206,6 +237,11 @@ def run_headless(args) -> int:
     print(f"  contacts  : {len(rows)}", file=out)
     print(f"  listeners : {len(listeners)} ({len(world)} reachable from any interface)", file=out)
     print("  states    : " + (", ".join(f"{k} {v}" for k, v in sorted(states.items())) or "—"), file=out)
+    if monitors:
+        print(f"  events    : {events.received} socket close(s) seen between scans"
+              f" ({events.state})", file=out)
+        print(f"  dns names : {dns.state}"
+              + (f", {len(domains)} learned" if len(domains) else ""), file=out)
     talkers = scanner.proc_io.top(5)
     if talkers:
         print("  talkers   : " + ", ".join(f"{n} {human_bytes(v)}" for n, v in talkers), file=out)

@@ -24,6 +24,7 @@ import unittest
 from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("BLACKICE_NO_MONITORS", "1")  # no resolvectl/ss -E per test window
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -3307,6 +3308,14 @@ class TestWatchMode(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 bit.main(["--watch", "--duration", "0"])
         self.assertTrue(run.called)
+
+
+def tearDownModule():
+    # Widgets released with deleteLater() are only destroyed by a running
+    # event loop, and a QWebEnginePage (MAP tab) that outlives its profile
+    # crashes the interpreter at exit, failing the run after "OK".
+    _app.processEvents()
+    _app.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
 
 
 if __name__ == "__main__":

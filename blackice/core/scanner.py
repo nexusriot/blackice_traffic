@@ -1,11 +1,12 @@
 """The socket-table scanner, free of Qt."""
 import socket
 import time
+import uuid
 from typing import Dict, List, Optional, Tuple
 
 import psutil
 
-from blackice.core.detect import executable_flags, read_exe_link
+from blackice.core.detect import LINEAGE_DEPTH, LINEAGE_SEP, executable_flags, read_exe_link
 from blackice.core.geo import GeoCache
 from blackice.core.lifecycle import ConnectionLifecycleTracker
 from blackice.core.model import ConnPoint, ListenPoint
@@ -30,6 +31,8 @@ class SocketScanner:
         # Read-only here: the resolver thread fills it, the scanner only
         # stamps whatever name is already known onto a fresh contact.
         self.rdns = rdns if rdns is not None else RDnsCache()
+        #: DomainCache filled by a DnsMonitor, when one runs
+        self.domains = None
         # Cleared at the start of every scan: a pid can be reused.
         self._pid_names: Dict[int, str] = {}
         self.proc_io = proc_io if proc_io is not None else ProcTrafficSampler()
@@ -41,6 +44,9 @@ class SocketScanner:
         self._processes = {}
         self._exe_flag_cache: Dict[int, List[str]] = {}
         self._geo_cache = GeoCache()
+        #: SocketEventMonitor feeding sockets that lived between two scans
+        self.events = None
+        self._owners: Dict[tuple, int] = {}
         #: build process_table on every scan (the PROCS tab wants it; a
         #: headless run does not pay for the ancestry walk unless asked)
         self.collect_processes = False
@@ -155,6 +161,62 @@ class SocketScanner:
         info.update(executable=executable, started=started, exe_flags=self._exe_flags(pid))
         return info
 
+    MAX_EVENTS_PER_SCAN = 1000
+
+    def _drain_events(self, seen_by_scans: set, now: float) -> List[ConnPoint]:
+        """Turn queued close events into contacts and closed lifecycle rows.
+
+        Skipped: anything a scan already tracked (the tracker reports its
+        close itself) and repeats beyond MAX_EVENTS_PER_SCAN. Each one is an
+        "opened" contact stamped with the moment the kernel closed it, which
+        is exactly the sighting the beacon detector wants."""
+        if self.events is None:
+            return []
+        points: List[ConnPoint] = []
+        for event in self.events.drain()[-self.MAX_EVENTS_PER_SCAN:]:
+            ident = (event["proto"], event["local_ip"], event["local_port"],
+                     event["ip"], event["port"])
+            if ident in seen_by_scans:
+                continue
+            pid = self._owners.get((event["proto"], event["local_ip"], event["local_port"]), 0)
+            ip, port, proto, ts = event["ip"], event["port"], event["proto"], event["ts"]
+            lat, lon, where, country = self._geo_lookup(ip)
+            asn = self._asn_lookup(ip) if not is_privateish(ip) else ""
+            executable, started = self._proc_identity(pid) if pid else ("", 0.0)
+            point = ConnPoint(
+                ip=ip, port=port, proto=proto, lat=lat or 0.0, lon=lon or 0.0,
+                label=f"{ip}:{port} ({proto}) — {where}", ts=ts,
+                process=self._proc_name(pid) if pid else "", asn=asn,
+                state="CLOSED", country=country, host=self.rdns.get(ip) or "",
+                domain=self.domains.get(ip) if self.domains is not None else "",
+                location=where, pid=pid, executable=executable, process_started=started,
+                local_ip=event["local_ip"], local_port=event["local_port"],
+                connection_id=uuid.uuid4().hex, lifecycle="opened", source="event",
+                exe_flags=self._exe_flags(pid) if pid else [])
+            points.append(point)
+            row = dict(point.__dict__, first_seen=ts, last_seen=ts, hits=1,
+                       lifecycle="closed", closed_at=ts)
+            self.lifecycle_rows.append(row)
+        return points
+
+    def lineage(self, pid) -> List[str]:
+        """Names from the oldest known ancestor down to pid itself."""
+        chain, seen = [], set()
+        pid = int(pid or 0)
+        while pid and pid in self.process_table and pid not in seen and len(chain) < LINEAGE_DEPTH:
+            seen.add(pid)
+            info = self.process_table[pid]
+            chain.append(str(info.get("name") or pid))
+            pid = int(info.get("ppid") or 0)
+        return list(reversed(chain))
+
+    def _annotate(self, point: dict):
+        names = self.lineage(point.get("pid"))
+        if len(names) >= 2:
+            point["parent"] = names[-2]
+        if names:
+            point["lineage"] = LINEAGE_SEP.join(names)
+
     def _build_process_table(self, pids) -> Dict[int, dict]:
         """Every socket owner plus its chain of parents up to init, so the
         tree shows *who started* the program that is talking."""
@@ -198,7 +260,13 @@ class SocketScanner:
         now = time.time()
         cutoff = now - 600
         self._seen = {k: t for k, t in self._seen.items() if t >= cutoff}
+        # Local socket -> owner, kept one scan back as well: a socket that a
+        # close event reports is gone by the time the event is read.
+        previous_owners, owners_now = self._owners, {}
         for c in conns:
+            if c.pid and c.laddr:
+                owners_now[("udp" if c.type == socket.SOCK_DGRAM else "tcp",
+                            normalize_ip(c.laddr.ip), int(c.laddr.port))] = int(c.pid)
             status = (c.status or "").upper()
             if status and status != "NONE":
                 state_counts[status] = state_counts.get(status, 0) + 1
@@ -252,13 +320,17 @@ class SocketScanner:
                                  lat=lat or 0.0, lon=lon or 0.0, label=label, ts=now,
                                  process=proc_name, asn=asn, state=status,
                                  country=country, host=self.rdns.get(ip) or "",
+                                 domain=self.domains.get(ip) if self.domains is not None else "",
                                  location=where, pid=int(c.pid or 0),
                                  executable=executable, process_started=process_started,
                                  local_ip=normalize_ip(c.laddr.ip) if c.laddr else "",
                                  local_port=int(c.laddr.port) if c.laddr else 0,
                                  exe_flags=self._exe_flags(c.pid)))
 
+        seen_by_scans = {key[:5] for key in self.lifecycle_tracker.active}
         self.lifecycle_rows = self.lifecycle_tracker.update([p.__dict__ for p in out], now)
+        self._owners = {**previous_owners, **owners_now}
+        event_points = self._drain_events(seen_by_scans, now)
         out = []
         for row in self.lifecycle_rows:
             if row["lifecycle"] == "closed":
@@ -268,17 +340,23 @@ class SocketScanner:
                 continue
             self._seen[key] = now
             out.append(ConnPoint(**{k: row[k] for k in ConnPoint.__dataclass_fields__}))
+        out.extend(event_points)
 
         if self.collect_processes:
             owners = {row.get("pid") for row in self.lifecycle_rows
                       if row.get("lifecycle") != "closed"}
             owners.update(lp.pid for lp in listening)
             self.process_table = self._build_process_table(owners)
+            for row in self.lifecycle_rows:
+                self._annotate(row)
+            for point in out:
+                self._annotate(point.__dict__)
 
         self.scan_stats = {
             "remote": remote,
             "unattributed": unattributed,
             "listeners": len(listening),
             "elevated": int(is_elevated()),
+            "events": len(event_points),
         }
         return out, listening, state_counts

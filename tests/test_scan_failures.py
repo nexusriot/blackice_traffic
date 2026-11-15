@@ -7,6 +7,7 @@ import unittest
 from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("BLACKICE_NO_MONITORS", "1")  # no live ss -E / resolvectl in unit tests
 import blackice_traffic as bit
 from blackice.cli import headless as bheadless
 

@@ -1,5 +1,6 @@
 """The optional on-disk history (SQLite)."""
 import json
+import math
 import os
 import sqlite3
 import threading
@@ -57,10 +58,23 @@ class SessionStore:
     )
 
     #: Every statement a fresh database ends up with (for tests and tools).
-    SCHEMA = BASE_SCHEMA + HABITS_SCHEMA
+    #: Version 4: who starts each program (parentage baseline) and how much
+    #: each program sends per clock hour (upload baseline).
+    BEHAVIOUR_SCHEMA = (
+        "CREATE TABLE IF NOT EXISTS process_parents ("
+        " process TEXT NOT NULL, parent TEXT NOT NULL, hits INTEGER NOT NULL DEFAULT 0,"
+        " first_seen REAL NOT NULL, last_seen REAL NOT NULL, PRIMARY KEY (process, parent))",
+        "CREATE INDEX IF NOT EXISTS process_parents_seen ON process_parents(last_seen)",
+        "CREATE TABLE IF NOT EXISTS process_bytes ("
+        " process TEXT NOT NULL, hour REAL NOT NULL, rx INTEGER NOT NULL DEFAULT 0,"
+        " tx INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (process, hour))",
+        "CREATE INDEX IF NOT EXISTS process_bytes_hour ON process_bytes(hour)",
+    )
+
+    SCHEMA = BASE_SCHEMA + HABITS_SCHEMA + BEHAVIOUR_SCHEMA
 
     #: PRAGMA user_version this code writes; see _MIGRATIONS.
-    SCHEMA_VERSION = 3
+    SCHEMA_VERSION = 4
 
     RETENTION_DAYS = 30
 
@@ -75,6 +89,7 @@ class SessionStore:
         self.error = ""
         self._session_started: Optional[float] = None
         self._lifecycle_written: Dict[str, float] = {}
+        self._parent_seen: set = set()
         # One connection shared by the UI thread (reads) and the writer
         # thread (writes); sqlite3 objects are not safe to use concurrently.
         self._lock = threading.RLock()
@@ -103,6 +118,7 @@ class SessionStore:
             return False
         self._db = db
         self._lifecycle_written = {}
+        self._parent_seen = set()
         # The baseline has to be read before this session writes anything,
         # otherwise every contact would immediately look already-known.
         self.baseline = self._read_baseline()
@@ -190,6 +206,13 @@ class SessionStore:
             "(process, executable, asn, country, hits, first_seen, last_seen)"
             " VALUES (?, '', ?, ?, ?, ?, ?)",
             [(p, a, c, h, f, l) for (p, a, c), (h, f, l) in merged.items()])
+
+    @classmethod
+    def _to_v4(cls, db: sqlite3.Connection):
+        """Parent and hourly-upload tables. Nothing to backfill: neither was
+        recorded before."""
+        for stmt in cls.BEHAVIOUR_SCHEMA:
+            db.execute(stmt)
 
     @classmethod
     def _to_v3(cls, db: sqlite3.Connection):
@@ -315,9 +338,74 @@ class SessionStore:
                         (process, normalize_executable(p.get("executable", "")),
                          ProcessBaseline.asn_number(p.get("asn", "")),
                          str(p.get("country", "") or "").upper(), ts, ts))
+                parent = str(p.get("parent", "") or "")
+                instance = (p.get("pid"), p.get("process_started"), process)
+                if process and parent and p.get("pid") and instance not in self._parent_seen:
+                    # One hit per process *instance*, not per socket or scan:
+                    # the baseline counts how often a program was started by
+                    # whom, and a browser with 80 sockets started once.
+                    self._parent_seen.add(instance)
+                    self._db.execute(
+                        "INSERT INTO process_parents(process, parent, hits, first_seen, last_seen)"
+                        " VALUES (?,?,1,?,?) ON CONFLICT(process, parent) DO UPDATE SET"
+                        " hits=hits+1, last_seen=excluded.last_seen", (process, parent, ts, ts))
             self._db.commit()
         except sqlite3.Error as e:
             self.error = str(e)
+
+    def parent_profiles(self, limit: int = 512) -> Dict[str, dict]:
+        """{process: {"parents": set, "hits": n}} for ParentageBaseline."""
+        if self._db is None:
+            return {}
+        try:
+            rows = self._db.execute(
+                "SELECT process, parent, hits FROM process_parents ORDER BY process").fetchall()
+        except sqlite3.Error:
+            return {}
+        out: Dict[str, dict] = {}
+        for process, parent, hits in rows:
+            profile = out.get(process)
+            if profile is None:
+                if len(out) >= limit:
+                    continue
+                profile = out[process] = {"parents": set(), "hits": 0}
+            profile["hits"] += int(hits or 0)
+            if len(profile["parents"]) < 64:
+                profile["parents"].add(parent)
+        return out
+
+    def record_process_bytes(self, deltas: Dict[str, Tuple[int, int]], now: Optional[float] = None):
+        """Add {process: (rx, tx)} deltas to this clock hour's bucket."""
+        if self._db is None or not deltas:
+            return
+        hour = math.floor((time.time() if now is None else float(now)) / 3600.0) * 3600.0
+        params = [(str(p), hour, int(rx), int(tx)) for p, (rx, tx) in deltas.items() if rx or tx]
+        if not params:
+            return
+        try:
+            with self._db:
+                self._db.executemany(
+                    "INSERT INTO process_bytes(process, hour, rx, tx) VALUES (?,?,?,?)"
+                    " ON CONFLICT(process, hour) DO UPDATE SET"
+                    " rx=rx+excluded.rx, tx=tx+excluded.tx", params)
+        except sqlite3.Error as e:
+            self.error = str(e)
+
+    def upload_profiles(self, before: Optional[float] = None) -> Dict[str, List[float]]:
+        """{process: [tx bytes per recorded hour]} for hours before `before`
+        (default: the current hour, which is still filling up)."""
+        if self._db is None:
+            return {}
+        before = (math.floor(time.time() / 3600.0) * 3600.0) if before is None else float(before)
+        try:
+            rows = self._db.execute(
+                "SELECT process, tx FROM process_bytes WHERE hour < ?", (before,)).fetchall()
+        except sqlite3.Error:
+            return {}
+        out: Dict[str, List[float]] = {}
+        for process, tx in rows:
+            out.setdefault(process, []).append(float(tx or 0))
+        return out
 
     def record_lifecycles(self, rows: List[dict], now: Optional[float] = None):
         """Persist socket lifetimes. Opens and closes are written at once; a
@@ -458,6 +546,8 @@ class SessionStore:
             self._db.execute("DELETE FROM contacts WHERE last_seen < ?", (cutoff,))
             self._db.execute("DELETE FROM connection_history WHERE last_seen < ?", (cutoff,))
             self._db.execute("DELETE FROM process_habits WHERE last_seen < ?", (cutoff,))
+            self._db.execute("DELETE FROM process_parents WHERE last_seen < ?", (cutoff,))
+            self._db.execute("DELETE FROM process_bytes WHERE hour < ?", (cutoff,))
             self._db.execute("DELETE FROM samples WHERE ts < ?", (cutoff,))
             self._db.commit()
         except sqlite3.Error:
@@ -471,6 +561,8 @@ class SessionStore:
             self._db.execute("DELETE FROM contacts")
             self._db.execute("DELETE FROM connection_history")
             self._db.execute("DELETE FROM process_habits")
+            self._db.execute("DELETE FROM process_parents")
+            self._db.execute("DELETE FROM process_bytes")
             self._db.execute("DELETE FROM samples")
             self._db.commit()
         except sqlite3.Error as e:
@@ -508,6 +600,7 @@ SessionStore._MIGRATIONS = {
     1: SessionStore._to_v1,
     2: SessionStore._to_v2,
     3: SessionStore._to_v3,
+    4: SessionStore._to_v4,
 }
 
 
@@ -525,6 +618,7 @@ def _locked(method):
 # GUI reads from the UI thread while StoreWriter writes from its own.
 for _name in ("open", "close", "touch_session", "process_profiles", "sessions_summary",
               "record_contacts", "record_lifecycles", "record_bytes", "recent_lifecycles",
+              "parent_profiles", "record_process_bytes", "upload_profiles",
               "lifecycles_between", "samples_between", "span", "record_sample", "set_host",
               "purge", "clear", "counts", "recent"):
     setattr(SessionStore, _name, _locked(getattr(SessionStore, _name)))

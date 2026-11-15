@@ -232,6 +232,7 @@ class StoreWriter(QtCore.QThread):
     failed = QtCore.pyqtSignal(str)
 
     WRITES = ("record_contacts", "record_lifecycles", "record_bytes", "record_sample",
+              "record_process_bytes",
               "touch_session", "set_host")
 
     def __init__(self, store, parent=None):
@@ -280,3 +281,23 @@ class StoreWriter(QtCore.QThread):
     def stop(self):
         if self.isRunning():
             self._queue.put(None)
+
+
+class ThreadBridge(QtCore.QObject):
+    """Carries callbacks from plain Python threads (core/dnswatch,
+    core/sockevents) onto the GUI thread as queued signals."""
+
+    pair = QtCore.pyqtSignal(str, str)
+    text = QtCore.pyqtSignal(str)
+
+    def emit_pair(self, a: str, b: str):
+        try:
+            self.pair.emit(a, b)
+        except RuntimeError:  # the window went away first
+            pass
+
+    def emit_text(self, value: str):
+        try:
+            self.text.emit(value)
+        except RuntimeError:
+            pass

@@ -10,7 +10,8 @@ from PyQt6 import QtCore, QtGui, QtWidgets
 from PyQt6.QtCore import Qt
 
 from blackice import APP_NAME
-from blackice.core.detect import BeaconDetector, ProcessBaseline
+from blackice.core.detect import (NEW_DESTINATION_FLOOR, BeaconDetector, ParentageBaseline,
+                                   ProcessBaseline, shell_under_service, upload_to_new_destination)
 from blackice.core.rules import FIREWALL_SYNTAXES, RULE_KINDS, RuleSet, WATCHLIST_TEMPLATE, firewall_rule
 from blackice.core.util import _stamp, csv_safe, human_bytes, ip_sort_key, is_privateish, port_service, rollup_counts
 from blackice.ui.theme import AMBER, BG, HackerFont, PHOSPHOR, PHOSPHOR_DIM, RED, _hacker_button, state_color
@@ -270,6 +271,7 @@ class ConnectionsTab(QtWidgets.QWidget):
         self.rules = RuleSet()
         self.baseline: Optional[set] = None
         self.process_baseline: Optional[ProcessBaseline] = None
+        self.parentage_baseline: Optional[ParentageBaseline] = None
         self.beacons = BeaconDetector()
         self._fcrdns: Dict[str, bool] = {}
         self.resolve_hosts = True
@@ -296,6 +298,11 @@ class ConnectionsTab(QtWidgets.QWidget):
         point["allow"] = self.rules.allowed(point)
         point["watch"] = self.rules.match(point)
         anomaly = self.process_baseline.judge(point) if self.process_baseline else []
+        if self.parentage_baseline is not None:
+            anomaly += self.parentage_baseline.judge(point)
+        anomaly += shell_under_service(point.get("lineage"))
+        # Reads NEW / NEW FOR, so it goes after the baselines have spoken.
+        anomaly += upload_to_new_destination(dict(point, anomaly=anomaly))
         point["anomaly"] = self.rules.filter_observations(point, anomaly)
         point["beacon"] = None if point["allow"] else self.beacons.verdict(key)
 
@@ -364,6 +371,24 @@ class ConnectionsTab(QtWidgets.QWidget):
             self._judge(key, point)
             self._apply_flags(row, point)
 
+    def set_parentage_baseline(self, baseline: Optional["ParentageBaseline"]):
+        """Who normally starts each program; retroactive like the others."""
+        self.parentage_baseline = baseline
+        for key, point in self._points.items():
+            row = self._rows.get(key)
+            if row is None:
+                continue
+            self._judge(key, point)
+            self._apply_flags(row, point)
+
+    def _announce_new(self, key: str, point: dict):
+        """Emit observations this contact has not reported before."""
+        noticed = point.setdefault("noticed", [])
+        fresh = [lbl for lbl in point.get("anomaly") or [] if lbl not in noticed]
+        noticed.extend(fresh)
+        if fresh:
+            self.anomalyNoticed.emit(f"{point.get('ip')}:{point.get('port')}", ", ".join(fresh))
+
     def set_fcrdns(self, ip: str, confirmed: bool):
         """Record whether an address's PTR name resolves back to it."""
         self._fcrdns[ip] = bool(confirmed)
@@ -375,6 +400,40 @@ class ConnectionsTab(QtWidgets.QWidget):
             if row is not None:
                 self._apply_flags(row, point)
 
+    @staticmethod
+    def _host_text(point: dict) -> str:
+        """The name the program looked up when known, else the PTR name."""
+        return str(point.get("domain") or point.get("host") or "")
+
+    def _show_host(self, row: int, point: dict):
+        cell = self.model.item(row, self.C_HOST)
+        if cell is None:
+            return
+        cell.setText(self._host_text(point))
+        bits = []
+        if point.get("domain"):
+            bits.append(f"looked up as: {point['domain']}")
+        if point.get("host"):
+            bits.append(f"PTR: {point['host']}")
+        cell.setToolTip("\n".join(bits))
+
+    def set_domain(self, ip: str, name: str):
+        """A name a program resolved to this address (systemd-resolved)."""
+        for key, point in self._points.items():
+            if point.get("ip") != ip or point.get("domain") == name:
+                continue
+            point["domain"] = name
+            row = self._rows.get(key)
+            if row is None:
+                continue
+            self._show_host(row, point)
+            before = point.get("watch") or []
+            self._judge(key, point)
+            self._apply_flags(row, point)
+            if point["watch"] and not before:
+                self.alertRaised.emit(f"{point.get('ip')}:{point.get('port')}",
+                                      ", ".join(point["watch"]))
+
     def set_host(self, ip: str, host: str):
         """Fill the Host column for every row sharing this address."""
         for key, point in self._points.items():
@@ -383,7 +442,7 @@ class ConnectionsTab(QtWidgets.QWidget):
             point["host"] = host
             row = self._rows.get(key)
             if row is not None and self.model.item(row, self.C_HOST) is not None:
-                self.model.item(row, self.C_HOST).setText(host)
+                self._show_host(row, point)
                 before = point.get("watch") or []
                 self._judge(key, point)
                 self._apply_flags(row, point)
@@ -438,6 +497,12 @@ class ConnectionsTab(QtWidgets.QWidget):
                 text, sort_value = self._bytes_cell(value)
                 cell.setText(text)
                 cell.setData(sort_value, Qt.ItemDataRole.UserRole)
+            if tx >= NEW_DESTINATION_FLOOR:
+                # A large upload is judged as it grows, not only when the
+                # contact is next re-seen by a scan.
+                self._judge(key, point)
+                self._apply_flags(row, point)
+                self._announce_new(key, point)
 
     def _flags_text(self, point: dict) -> str:
         parts = []
@@ -485,6 +550,8 @@ class ConnectionsTab(QtWidgets.QWidget):
                 f"Process started: {_stamp(point['process_started']) if point.get('process_started') else 'unknown'}\n"
                 + (f"Binary integrity: {', '.join(point['exe_flags'])}\n"
                    if point.get("exe_flags") else "")
+                + (f"Started by: {point['lineage'].replace('>', ' → ')}\n"
+                   if point.get("lineage") else "")
                 + "Enable HISTORY and select CONNECTION LIFECYCLES to inspect separate owners.")
         if state_cell is not None and not point.get("watch"):
             state_cell.setForeground(QtGui.QBrush(state_color(point.get("state", ""))))
@@ -528,6 +595,8 @@ class ConnectionsTab(QtWidgets.QWidget):
                     point["fcrdns"] = existing.get("fcrdns")
                 for field in ("rx_bytes", "tx_bytes"):
                     point[field] = existing.get(field, 0)
+                for field in ("parent", "lineage", "domain"):
+                    point[field] = point.get(field) or existing.get(field, "")
             else:
                 point["new"] = bool(self.baseline is not None
                                     and ip not in self.baseline
@@ -565,8 +634,8 @@ class ConnectionsTab(QtWidgets.QWidget):
                 self.model.item(src_row, self.C_LOCATION).setText(location)
                 if state:
                     self.model.item(src_row, self.C_STATE).setText(state)
-                if point["host"]:
-                    self.model.item(src_row, self.C_HOST).setText(point["host"])
+                if point["host"] or point.get("domain"):
+                    self._show_host(src_row, point)
                 if process:
                     self.model.item(src_row, self.C_PROCESS).setText(process)
                 if asn:
@@ -580,7 +649,7 @@ class ConnectionsTab(QtWidgets.QWidget):
                 self._make_item(proto.upper()),
                 self._make_item(state),
                 self._make_item(ip, ip_sort_key(ip)),
-                self._make_item(point["host"]),
+                self._make_item(self._host_text(point)),
                 self._make_item(port_svc, port),
                 self._make_item(location),
                 self._make_item(process),
@@ -594,6 +663,7 @@ class ConnectionsTab(QtWidgets.QWidget):
             self.model.appendRow(row)
             self._rows[key] = self.model.rowCount() - 1
             self._apply_flags(self.model.rowCount() - 1, point)
+            self._show_host(self.model.rowCount() - 1, point)
 
             if point["watch"]:
                 self.alertRaised.emit(f"{ip}:{port}", ", ".join(point["watch"]))
