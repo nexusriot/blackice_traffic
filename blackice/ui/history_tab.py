@@ -39,6 +39,8 @@ class HistoryTab(QtWidgets.QWidget):
 
     snapshotRequested = QtCore.pyqtSignal()
     csvExportRequested = QtCore.pyqtSignal()
+    #: FORGET ALL went through: anything holding a copy of history must drop it
+    forgotten = QtCore.pyqtSignal()
 
     def __init__(self, store: Optional["SessionStore"] = None):
         super().__init__()
@@ -351,6 +353,7 @@ class HistoryTab(QtWidgets.QWidget):
         if answer != QtWidgets.QMessageBox.StandardButton.Yes:
             return
         self.store.clear()
+        self.forgotten.emit()
         self.refresh()
 
     def export_csv(self, path: str):

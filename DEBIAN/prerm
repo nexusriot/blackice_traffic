@@ -1,4 +1,6 @@
 #!/bin/sh
-
-rm /usr/share/applications/blackice_traffic.desktop
-
+set -e
+# Nothing to undo: every installed file belongs to the package and dpkg
+# removes it. (Releases up to 0.19.1 moved the desktop entry into place
+# from postinst and deleted it here.)
+exit 0

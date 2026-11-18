@@ -3,7 +3,10 @@ Version: _version_
 Section: net
 Priority: optional
 Architecture: amd64
-Depends: libc6, libglib2.0-0, libnss3, libgl1
+Depends: libc6, libglib2.0-0, libnss3, libgl1, libegl1, libgbm1, libx11-6, libx11-xcb1,
+ libxcb1, libxext6, libxrender1, libxi6, libxrandr2, libxfixes3, libxcomposite1,
+ libxdamage1, libxtst6, libfontconfig1, libfreetype6, libstdc++6, libgcc-s1,
+ libexpat1, zlib1g
 Maintainer: Vladislav Ananev <nexus.riot@gmail.com>
 Installed-Size: _size_
 Description: Simple Network Traffic Visualizer

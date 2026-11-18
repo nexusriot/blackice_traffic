@@ -3,7 +3,7 @@ __pycache__/
 *.py[cod]
 .venv/
 
-# Tool caches and local agent/editor state
+# Tool caches, coverage and local agent/editor state
 .ruff_cache/
 .pytest_cache/
 .coverage
@@ -13,12 +13,18 @@ htmlcov/
 .vscode/
 .idea/
 
-# Build output (PyInstaller, make bin, make deb)
+# Local builds: PyInstaller work and output (build/, dist/, the spec that
+# build_linux_bin.sh and build_win.cmd generate), the binary `make bin` copies
+# to the root, and the .deb staging tree build_deb.sh writes under build/
 build/
 dist/
 *.spec
 /blackice_traffic
 blackice-traffic_*.deb
 
-# MaxMind GeoLite2 databases: not redistributable, dropped in by hand
+# Release builds: `make linux` / `make windows` / `make all` (packaging/)
+release/
+
+# MaxMind GeoLite2 databases: not redistributable, dropped in by hand.
+# (The tests write synthetic ones to temporary directories, never here.)
 *.mmdb

@@ -14,12 +14,14 @@ from blackice.core.detect import ParentageBaseline, ProcessBaseline, SocketHealt
 from blackice.core.proctraffic import attribution_summary
 from blackice.core.rules import RuleSet, WATCHLIST_TEMPLATE, default_watchlist_path
 from blackice.core.dnswatch import DnsMonitor, DomainCache
+from blackice.core.findings import FindingsRegistry
 from blackice.core.sockevents import SocketEventMonitor
 from blackice.core.store import SessionStore
 from blackice.core.util import EXPOSURE_WORLD, is_notable_listener, is_virtual_nic, resource_path
 from blackice.ui.config import AppConfig
 from blackice.ui.contacts_tab import ConnectionsTab, WatchlistDialog
 from blackice.ui.dashboard import BlackIceDashboard
+from blackice.ui.findings_tab import FindingsTab
 from blackice.ui.history_tab import HistoryTab
 from blackice.ui.listeners_tab import ListenersTab
 from blackice.ui.proctree_tab import ProcessTreeTab
@@ -63,6 +65,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.map.set_store(self.store)
         self.stats = StatsTab()
         self.history = HistoryTab(self.store)
+        self.findings = FindingsRegistry()
+        self.find_tab = FindingsTab(self.findings)
         self.procs = ProcessTreeTab()
 
         self.tabs.addTab(self.dash, "BLACK ICE")
@@ -72,6 +76,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tabs.addTab(self.map, "MAP")
         self.tabs.addTab(self.stats, "STATS")
         self.tabs.addTab(self.history, "HISTORY")
+        self.tabs.addTab(self.find_tab, self.FINDINGS_TAB)
         # The database keeps filling while another tab is in front, so the
         # counts this tab last drew go stale the moment you look away.
         self.tabs.currentChanged.connect(self._on_tab_changed)
@@ -106,6 +111,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.conns.rules_btn.clicked.connect(lambda: self.reload_rules(announce=True))
         self.conns.rulesEditRequested.connect(self.edit_watchlist)
         self.conns.anomalyNoticed.connect(self._on_anomaly)
+        self.conns.findingsRaised.connect(self._on_findings)
+        self.find_tab.changed.connect(self._on_findings_reviewed)
+        self.find_tab.drillDown.connect(self._on_drill_down)
+        self.find_tab.watchlistAppendRequested.connect(self.append_watchlist)
+        self.find_tab.snapshotRequested.connect(lambda: self._snapshot(self.find_tab, "blackice_findings"))
+        self.find_tab.csvExportRequested.connect(self._export_findings)
+        self.history.forgotten.connect(self._on_history_forgotten)
 
         self.watchlist_path = default_watchlist_path()
         self.reload_rules()
@@ -262,6 +274,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     #: which contact column each rollup field is actually stored in
     DRILL_COLUMNS = {
+        "ip": (ConnectionsTab.C_IP, True),
         "process": (ConnectionsTab.C_PROCESS, False),
         "asn": (ConnectionsTab.C_ASN, False),
         # There is no Country column; the code is the tail of Location, so it
@@ -336,11 +349,13 @@ class MainWindow(QtWidgets.QMainWindow):
     def _refresh_tray(self):
         if self.tray is None:
             return
-        alert = bool(self._alert_endpoints)
-        self.tray.setIcon(tray_icon(alert))
+        # The pip follows open findings, so acknowledging them puts it out;
+        # before this it stayed red until the app was restarted.
+        self.tray.setIcon(tray_icon(self.findings.needs_attention()))
         self.tray.setToolTip(
             f"{APP_NAME} — {self.conns.model.rowCount()} contacts, "
-            f"{len(self._alert_endpoints)} flagged")
+            f"{len(self._alert_endpoints)} flagged, "
+            f"{self.findings.counts()['open']} open finding(s)")
 
     def _on_freeze(self, on: bool):
         """Hold the view still.
@@ -376,6 +391,69 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.tabs.widget(index) is self.history:
             self.history.refresh()
 
+    # ---- findings -------------------------------------------------------
+
+    FINDINGS_TAB = "FINDINGS"
+
+    def _tab_name(self, index: int) -> str:
+        """A tab's name without its badge ("FINDINGS · 3" -> "FINDINGS"), so
+        a saved tab still restores when the count has changed."""
+        return self.tabs.tabText(index).split(" · ", 1)[0]
+
+    def _record_finding(self, kind: str, subject: str, label: str, process: str = "",
+                        detail: Optional[dict] = None):
+        self._on_findings([{"kind": kind, "subject": subject, "label": label,
+                            "process": process, "detail": detail or {}}])
+
+    def _on_findings(self, items: list):
+        """Findings from the contact table arrive when it judges a contact.
+        While the view is frozen the table judges nothing, so those findings
+        land on the first sighting after the freeze; findings raised here
+        (exposure, uploads, socket health) are recorded during a freeze too."""
+        for item in items or ():
+            self.findings.record(**item)
+        if items:
+            self._findings_changed()
+
+    def _on_findings_reviewed(self):
+        self._findings_changed()
+        self._flush_findings()
+
+    def _findings_changed(self):
+        self.find_tab.refresh_if_visible()
+        n = self.findings.counts()["open"]
+        index = self.tabs.indexOf(self.find_tab)
+        self.tabs.setTabText(index, f"{self.FINDINGS_TAB} · {n}" if n else self.FINDINGS_TAB)
+        self._refresh_tray()
+
+    def _flush_findings(self):
+        """Changed findings to the database, batched (the 5 s tick, review
+        actions, toggling history off and closing)."""
+        if not self.store.enabled:
+            return
+        rows = self.findings.take_dirty()
+        if rows:
+            self.writer.submit("record_findings", rows)
+
+    def _on_history_forgotten(self):
+        """FORGET ALL deletes findings from disk; the in-memory copy goes
+        too, or the next flush would write them straight back."""
+        self.findings.clear()
+        self._findings_changed()
+        self.dash.set_event("[*] findings forgotten with the rest of history")
+
+    def _export_findings(self):
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        default = os.path.join(os.path.expanduser("~"), f"blackice_findings_{ts}.csv")
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export Findings", default, "CSV (*.csv)")
+        if not path:
+            return
+        try:
+            self.find_tab.export_csv(path)
+            self.dash.set_event(f"[*] findings CSV exported → {path}")
+        except OSError as e:
+            self.dash.set_event(f"[!] findings export failed: {e}")
+
     def _on_anomaly(self, endpoint: str, labels: str):
         """Behavioural observations are reported, not alarmed about: a
         software updater on a ten-minute timer is indistinguishable from a
@@ -387,6 +465,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # hole in the series would hide exactly the trend it looks for.
         for message in self.health.feed(counts):
             self.dash.set_event(f"[!] {message}")
+            self._record_finding("health", "socket table", message)
         if not self._frozen:
             self.dash.set_states(counts)
 
@@ -418,6 +497,13 @@ class MainWindow(QtWidgets.QMainWindow):
         if sensitive:
             self._on_alert(ListenersTab.describe(sensitive[0]),
                            "SENSITIVE PORT NOW REACHABLE FROM ANY INTERFACE")
+        for listener in sensitive:
+            self._record_finding(
+                "exposure", f"{str(listener.get('proto', '')).upper()} "
+                            f"{listener.get('ip')}:{listener.get('port')}",
+                f"{listener.get('note')} REACHABLE FROM ANY INTERFACE",
+                process=str(listener.get("process") or ""),
+                detail={"pid": listener.get("pid"), "proto": listener.get("proto")})
 
     def _on_listeners_closed(self, closed: List[dict]):
         for listener in filter(is_notable_listener, closed):
@@ -459,6 +545,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_history_toggled(self, on: bool):
         self.cfg.set("history/enabled", bool(on))
         if not on:
+            self._flush_findings()
             self.writer.drain()
             self.store.close()
             self.conns.set_baseline(None)
@@ -483,6 +570,12 @@ class MainWindow(QtWidgets.QMainWindow):
         parentage = ParentageBaseline(self.store.parent_profiles())
         self.conns.set_parentage_baseline(parentage)
         self.uploads = UploadMonitor(self.store.upload_profiles())
+        # Earlier sessions' findings join this one's; everything is written
+        # back so findings raised before the toggle are kept too.
+        self.findings.merge(self.store.load_findings())
+        self.findings.mark_all_dirty()
+        self._flush_findings()
+        self._findings_changed()
         contacts, samples = self.store.counts()
         learned = sum(1 for name in profiles.profiles if profiles.knows(name))
         self.dash.set_event(
@@ -510,7 +603,7 @@ class MainWindow(QtWidgets.QMainWindow):
         header = self.conns.view.horizontalHeader()
         self.cfg.set("window/geometry", self.saveGeometry())
         # By name: an index silently points somewhere else once a tab is added.
-        self.cfg.set("window/tab", self.tabs.tabText(self.tabs.currentIndex()))
+        self.cfg.set("window/tab", self._tab_name(self.tabs.currentIndex()))
         self.cfg.set("dash/iface", self.dash.iface.currentText())
         self.cfg.set("stats/iface", self.stats.iface_combo.currentText())
         self.cfg.set("stats/window", int(self.stats.graph._window))
@@ -542,7 +635,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._ensure_on_screen()
 
         tab = str(self.cfg.get("window/tab", "") or "")
-        names = [self.tabs.tabText(i) for i in range(self.tabs.count())]
+        names = [self._tab_name(i) for i in range(self.tabs.count())]
         if tab in names:
             self.tabs.setCurrentIndex(names.index(tab))
         elif tab.isdigit():
@@ -631,6 +724,9 @@ class MainWindow(QtWidgets.QMainWindow):
             pass
         if not self._frozen:
             self.stats.set_rollups(self.conns.points())
+        if self.findings.expire_snoozes():
+            self._findings_changed()
+        self._flush_findings()
         self._refresh_tray()
 
     @staticmethod
@@ -706,6 +802,9 @@ class MainWindow(QtWidgets.QMainWindow):
             if self.conns.rules.allowed({"process": finding["process"]}):
                 continue
             self.dash.set_event(f"[~] {finding['label']}")
+            self._record_finding("upload", finding["process"], finding["label"],
+                                 process=finding["process"],
+                                 detail={"sent": finding["sent"], "usual": finding["usual"]})
 
     def _on_peer_io(self, totals: Dict[str, Tuple[int, int]]):
         """Turn the scanner's since-startup byte totals into increments for
@@ -862,6 +961,7 @@ class MainWindow(QtWidgets.QMainWindow):
         for monitor in (self.dns, self.sock_events):
             monitor.stop()
         # Last: whatever the scanner handed over before stopping gets written.
+        self._flush_findings()
         self.writer.drain()
         self._shutdown_thread(self.writer, self.writer.stop)
         self.store.close()

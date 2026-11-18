@@ -39,7 +39,11 @@ cp resources/icon.ico "$res_dir"
 cp resources/world.bin "$res_dir"
 cp -r resources/leaflet "$res_dir/"
 cp resources/icon.png "$lib_dir"
-cp resources/blackice_traffic.desktop "$lib_dir"
+# Shipped where desktops look for it, so dpkg owns it: it used to be moved
+# there by postinst, which failed wherever /usr/share/applications did not
+# exist yet and left a file dpkg could not remove.
+mkdir -p "$folder_name/usr/share/applications"
+cp resources/blackice_traffic.desktop "$folder_name/usr/share/applications/"
 cp LICENSE "$lib_dir"
 
 # The MaxMind databases are not redistributable and are gitignored, so a fresh

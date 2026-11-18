@@ -138,7 +138,7 @@ class TestParentageStore(TempDir):
         db.close()
         store = SessionStore(self.path("h.db"))
         self.assertTrue(store.open(), store.error)
-        self.assertEqual(SessionStore.schema_version(store._db), 4)
+        self.assertEqual(SessionStore.schema_version(store._db), SessionStore.SCHEMA_VERSION)
         tables = {r[0] for r in store._db.execute("SELECT name FROM sqlite_master")}
         self.assertTrue({"process_parents", "process_bytes"} <= tables)
         store.close()

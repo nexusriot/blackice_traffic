@@ -232,7 +232,7 @@ class StoreWriter(QtCore.QThread):
     failed = QtCore.pyqtSignal(str)
 
     WRITES = ("record_contacts", "record_lifecycles", "record_bytes", "record_sample",
-              "record_process_bytes",
+              "record_process_bytes", "record_findings",
               "touch_session", "set_host")
 
     def __init__(self, store, parent=None):

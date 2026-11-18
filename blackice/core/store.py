@@ -71,10 +71,22 @@ class SessionStore:
         "CREATE INDEX IF NOT EXISTS process_bytes_hour ON process_bytes(hour)",
     )
 
-    SCHEMA = BASE_SCHEMA + HABITS_SCHEMA + BEHAVIOUR_SCHEMA
+    #: Version 5: findings and their review state (acknowledged, snoozed),
+    #: so what the detectors raised survives a restart until someone looks.
+    FINDINGS_SCHEMA = (
+        "CREATE TABLE IF NOT EXISTS findings ("
+        " key TEXT PRIMARY KEY, kind TEXT NOT NULL, severity TEXT NOT NULL,"
+        " subject TEXT NOT NULL, label TEXT NOT NULL, process TEXT NOT NULL DEFAULT '',"
+        " first_seen REAL NOT NULL, last_seen REAL NOT NULL, count INTEGER NOT NULL DEFAULT 1,"
+        " state TEXT NOT NULL DEFAULT 'open', changed REAL NOT NULL,"
+        " snooze_until REAL NOT NULL DEFAULT 0, detail TEXT NOT NULL DEFAULT '{}')",
+        "CREATE INDEX IF NOT EXISTS findings_seen ON findings(last_seen)",
+    )
+
+    SCHEMA = BASE_SCHEMA + HABITS_SCHEMA + BEHAVIOUR_SCHEMA + FINDINGS_SCHEMA
 
     #: PRAGMA user_version this code writes; see _MIGRATIONS.
-    SCHEMA_VERSION = 4
+    SCHEMA_VERSION = 5
 
     RETENTION_DAYS = 30
 
@@ -206,6 +218,51 @@ class SessionStore:
             "(process, executable, asn, country, hits, first_seen, last_seen)"
             " VALUES (?, '', ?, ?, ?, ?, ?)",
             [(p, a, c, h, f, l) for (p, a, c), (h, f, l) in merged.items()])
+
+    @classmethod
+    def _to_v5(cls, db: sqlite3.Connection):
+        """The findings table. Nothing to backfill: findings were never kept."""
+        for stmt in cls.FINDINGS_SCHEMA:
+            db.execute(stmt)
+
+    FINDING_FIELDS = ("key", "kind", "severity", "subject", "label", "process", "first_seen",
+                      "last_seen", "count", "state", "changed", "snooze_until")
+
+    def record_findings(self, rows: List[dict]):
+        """Upsert whole finding rows (the registry is the source of truth)."""
+        if self._db is None or not rows:
+            return
+        params = [tuple(r.get(f) for f in self.FINDING_FIELDS)
+                  + (json.dumps(r.get("detail") or {}, default=str),) for r in rows]
+        try:
+            with self._db:
+                self._db.executemany(
+                    "INSERT OR REPLACE INTO findings(" + ", ".join(self.FINDING_FIELDS)
+                    + ", detail) VALUES (" + ",".join("?" * (len(self.FINDING_FIELDS) + 1)) + ")",
+                    params)
+        except sqlite3.Error as e:
+            self.error = str(e)
+
+    def load_findings(self, limit: int = 5000) -> List[dict]:
+        """Recorded findings, most recently seen first."""
+        if self._db is None:
+            return []
+        try:
+            cur = self._db.execute(
+                "SELECT " + ", ".join(self.FINDING_FIELDS) + ", detail FROM findings"
+                " ORDER BY last_seen DESC LIMIT ?", (int(limit),))
+            rows = cur.fetchall()
+        except sqlite3.Error:
+            return []
+        out = []
+        for values in rows:
+            row = dict(zip(self.FINDING_FIELDS, values[:-1]))
+            try:
+                row["detail"] = json.loads(values[-1] or "{}")
+            except ValueError:
+                row["detail"] = {}
+            out.append(row)
+        return out
 
     @classmethod
     def _to_v4(cls, db: sqlite3.Connection):
@@ -549,6 +606,7 @@ class SessionStore:
             self._db.execute("DELETE FROM process_parents WHERE last_seen < ?", (cutoff,))
             self._db.execute("DELETE FROM process_bytes WHERE hour < ?", (cutoff,))
             self._db.execute("DELETE FROM samples WHERE ts < ?", (cutoff,))
+            self._db.execute("DELETE FROM findings WHERE last_seen < ?", (cutoff,))
             self._db.commit()
         except sqlite3.Error:
             pass
@@ -564,6 +622,7 @@ class SessionStore:
             self._db.execute("DELETE FROM process_parents")
             self._db.execute("DELETE FROM process_bytes")
             self._db.execute("DELETE FROM samples")
+            self._db.execute("DELETE FROM findings")
             self._db.commit()
         except sqlite3.Error as e:
             self.error = str(e)
@@ -601,6 +660,7 @@ SessionStore._MIGRATIONS = {
     2: SessionStore._to_v2,
     3: SessionStore._to_v3,
     4: SessionStore._to_v4,
+    5: SessionStore._to_v5,
 }
 
 
@@ -619,6 +679,7 @@ def _locked(method):
 for _name in ("open", "close", "touch_session", "process_profiles", "sessions_summary",
               "record_contacts", "record_lifecycles", "record_bytes", "recent_lifecycles",
               "parent_profiles", "record_process_bytes", "upload_profiles",
+              "record_findings", "load_findings",
               "lifecycles_between", "samples_between", "span", "record_sample", "set_host",
               "purge", "clear", "counts", "recent"):
     setattr(SessionStore, _name, _locked(getattr(SessionStore, _name)))

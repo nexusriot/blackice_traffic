@@ -1,3 +1,6 @@
 #!/bin/sh
-
-mv /usr/lib/blackice_traffic/blackice_traffic.desktop /usr/share/applications/blackice_traffic.desktop
+set -e
+# The desktop entry is a packaged file now; just refresh the menu cache.
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q /usr/share/applications || true
+fi

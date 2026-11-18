@@ -1183,7 +1183,8 @@ class TestMainWindowFeatures(unittest.TestCase):
     def test_listen_tab_exists_and_receives_listeners(self):
         w = self._window()
         self.assertEqual([w.tabs.tabText(i) for i in range(w.tabs.count())],
-                         ["BLACK ICE", "CONTACTS", "LISTEN", "PROCS", "MAP", "STATS", "HISTORY"])
+                         ["BLACK ICE", "CONTACTS", "LISTEN", "PROCS", "MAP", "STATS", "HISTORY",
+                          "FINDINGS"])
         w.listen.set_listeners([_listener()])
         self.assertEqual(w.listen.model.rowCount(), 1)
 

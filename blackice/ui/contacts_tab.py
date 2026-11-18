@@ -12,6 +12,7 @@ from PyQt6.QtCore import Qt
 from blackice import APP_NAME
 from blackice.core.detect import (NEW_DESTINATION_FLOOR, BeaconDetector, ParentageBaseline,
                                    ProcessBaseline, shell_under_service, upload_to_new_destination)
+from blackice.core.findings import contact_findings
 from blackice.core.rules import FIREWALL_SYNTAXES, RULE_KINDS, RuleSet, WATCHLIST_TEMPLATE, firewall_rule
 from blackice.core.util import _stamp, csv_safe, human_bytes, ip_sort_key, is_privateish, port_service, rollup_counts
 from blackice.ui.theme import AMBER, BG, HackerFont, PHOSPHOR, PHOSPHOR_DIM, RED, _hacker_button, state_color
@@ -180,6 +181,9 @@ class ConnectionsTab(QtWidgets.QWidget):
     #: (endpoint, what is unusual about it) — a measurement, not a verdict,
     #: so it goes to the event log rather than the watchlist banner
     anomalyNoticed = QtCore.pyqtSignal(str, str)
+    #: [record() kwargs] for the FINDINGS tab — the same events as
+    #: alertRaised/anomalyNoticed, structured instead of joined into text
+    findingsRaised = QtCore.pyqtSignal(list)
 
     def __init__(self):
         super().__init__()
@@ -388,6 +392,15 @@ class ConnectionsTab(QtWidgets.QWidget):
         noticed.extend(fresh)
         if fresh:
             self.anomalyNoticed.emit(f"{point.get('ip')}:{point.get('port')}", ", ".join(fresh))
+            self._raise_findings(point, fresh)
+
+    def _raise_findings(self, point: dict, labels: List[str], kind: Optional[str] = None):
+        if labels:
+            self.findingsRaised.emit(contact_findings(point, labels, kind))
+
+    def _raise_watch(self, point: dict):
+        self.alertRaised.emit(f"{point.get('ip')}:{point.get('port')}", ", ".join(point["watch"]))
+        self._raise_findings(point, point["watch"], "watchlist")
 
     def set_fcrdns(self, ip: str, confirmed: bool):
         """Record whether an address's PTR name resolves back to it."""
@@ -431,8 +444,7 @@ class ConnectionsTab(QtWidgets.QWidget):
             self._judge(key, point)
             self._apply_flags(row, point)
             if point["watch"] and not before:
-                self.alertRaised.emit(f"{point.get('ip')}:{point.get('port')}",
-                                      ", ".join(point["watch"]))
+                self._raise_watch(point)
 
     def set_host(self, ip: str, host: str):
         """Fill the Host column for every row sharing this address."""
@@ -447,8 +459,7 @@ class ConnectionsTab(QtWidgets.QWidget):
                 self._judge(key, point)
                 self._apply_flags(row, point)
                 if point["watch"] and not before:
-                    self.alertRaised.emit(f"{point.get('ip')}:{point.get('port')}",
-                                          ", ".join(point["watch"]))
+                    self._raise_watch(point)
 
     # ---- table ----------------------------------------------------------
 
@@ -558,6 +569,7 @@ class ConnectionsTab(QtWidgets.QWidget):
 
     def add_points(self, points: List[dict]):
         unresolved: List[str] = []
+        sightings: List[dict] = []  # one findingsRaised per scan, not per contact
         for p in points:
             proto = p.get("proto", "?")
             ip = p.get("ip", "?")
@@ -605,20 +617,29 @@ class ConnectionsTab(QtWidgets.QWidget):
 
             # Say each thing once: a persistent contact is re-seen every
             # twenty seconds and must not re-announce itself every time.
-            fresh = []
-            observations = list(point["anomaly"])
+            fresh, found = [], []
             proc = process or (existing or {}).get("process", "") or "?"
-            observations.extend(f"{lbl} ({proc})" for lbl in point.get("exe_flags") or [])
+            # (log text, finding label): exe flags read "EXE IN /tmp (curl)"
+            # in the log, but the finding keeps the program in its own column.
+            observations = [(lbl, lbl) for lbl in point["anomaly"]]
+            observations += [(f"{lbl} ({proc})", lbl) for lbl in point.get("exe_flags") or []]
             if point["beacon"]:
-                observations.append(BeaconDetector.describe(point["beacon"]))
-            for label in observations:
-                if label not in noticed:
-                    noticed.append(label)
-                    fresh.append(label)
+                text = BeaconDetector.describe(point["beacon"])
+                observations.append((text, text))
+            for text, label in observations:
+                if text not in noticed:
+                    noticed.append(text)
+                    fresh.append(text)
+                    found.append(label)
             point["noticed"] = noticed
             self._points[key] = point
             if fresh:
                 self.anomalyNoticed.emit(f"{ip}:{port}", ", ".join(fresh))
+            # The log says each thing once; the FINDINGS tab hears every
+            # sighting, so its count and last-seen keep moving while the
+            # contact keeps doing it.
+            sightings += contact_findings(point, point["watch"], "watchlist")
+            sightings += contact_findings(point, [label for _text, label in observations])
 
             if key in self._rows:
                 src_row = self._rows[key]
@@ -668,6 +689,8 @@ class ConnectionsTab(QtWidgets.QWidget):
             if point["watch"]:
                 self.alertRaised.emit(f"{ip}:{port}", ", ".join(point["watch"]))
 
+        if sightings:
+            self.findingsRaised.emit(sightings)
         if unresolved:
             self.resolveRequested.emit(sorted(set(unresolved)))
         self._enforce_cap()

@@ -10,15 +10,41 @@ showing your remote connections — with optional **"my location"** marker and r
 
 WARNING: this __not__ a hack tool, just a educational project made just 4fun
 
-![Traffic](resources/traffic.png)
+### Screenshots
+
+**BLACK ICE** — live bandwidth, socket-state histogram, event log, and the watchlist banner
+![Dashboard](resources/traffic.png)
+
+**CONTACTS** — every remote endpoint with owner, RX/TX bytes and flags: `⚑` watchlist hits in red, `✓` covered by an allow rule
+![Contacts](resources/contacts.png)
+
+**FINDINGS** — everything the detectors raised, deduplicated and counted, open until you acknowledge or snooze it
+![Findings](resources/findings.png)
+
+**PROCS** — who started the program that is talking, down to each socket and listener
+![Process tree](resources/procs.png)
+
+**LISTEN** — this host's attack surface, TCP and UDP, with exposure and sensitive ports called out
 ![Listening sockets](resources/listen.png)
+
+**MAP** — offline world outline, contacts clustered by network, with history replay
 ![Map](resources/map.png)
+
+**STATS** — bandwidth history, top countries and top talkers by real TCP bytes
+![Stats](resources/stats.png)
+
+<sub>Screenshots are of a real session on live data, anonymised before display: remote and
+LAN addresses are remapped to the documentation ranges (203.0.113.0/24, 192.168.0.0/24),
+host names, user names, home paths and command lines are replaced. The only staged part
+is the watchlist, which holds a few demo rules. Locations are the GeoIP result for the
+real peer.</sub>
 
 ---
 ## Features
 
-Current release: **0.19.1** — unusual parentage, upload signals, the domain names programs looked up,
-connections that live between two scans (kernel close events), and GeoIP tested end to end.
+Current release: **0.20.0** — the FINDINGS tab (everything the detectors raised, kept until
+reviewed) and hermetic release builds: `make all` produces the Linux executable, the `.deb` and
+a Windows installer from pinned docker images.
 
 - Old‑school **BLACK ICE / cyberpunk** interface  :) 
 - Live RX/TX bandwidth (per interface or total)  
@@ -119,6 +145,11 @@ connections that live between two scans (kernel close events), and GeoIP tested 
   You download and refresh it; the app never does
 - **Watchlist rules** — your own CIDR / port / ASN / country / process / host rules
   flag matching contacts red and raise an alert banner
+- **FINDINGS tab** — every watchlist hit, exposure, binary-integrity flag, suspicious
+  parentage, behavioural observation, beacon, upload and socket-health warning becomes
+  one finding: deduplicated, counted, with first and last seen, and **open** until you
+  acknowledge it, snooze it for a day, or allow it. The tab badge and the tray pip count
+  open findings, so reviewing them puts the pip out. Kept across restarts while HISTORY is on
 - **Allow rules** — prefix any rule with `allow` (or right-click a contact → *Allow — stop
   flagging*) to mark what it matches as known and fine: no watchlist hit, no behavioural
   observation, no beacon report, no `--watch` exit code. Binary integrity flags and
@@ -147,7 +178,7 @@ connections that live between two scans (kernel close events), and GeoIP tested 
 
 ## Requirements
 
-- Linux/Windows*
+- Linux (Windows: runs, with the Linux-only parts switched off — see below)
 - Python 3.9+
 - PyQt6
 - psutil
@@ -157,6 +188,10 @@ Optional:
   offline map is drawn natively and works without it
 - `geoip2` + `GeoLite2-City.mmdb` for offline geolocation
 - `GeoLite2-ASN.mmdb` for the ASN/Org column and the TOP NETWORKS rollup
+
+On Windows the scanner, contacts, listeners, map, history and findings work; what reads
+Linux-only interfaces is unavailable and says so: per-process byte counts (`ss`), close
+events (`ss -E`), domain names (systemd-resolved) and binary integrity flags (`/proc/<pid>/exe`).
 
 ---
 
@@ -278,7 +313,12 @@ refreshing the file is up to you — the app never downloads it, which keeps the
 to go stale" promise honest: the list is as fresh as you made it, and you can see its date.
 
 Matching contacts turn red, get the rule's label in the **Flags** column, and raise the
-alert banner on the BLACK ICE tab.
+alert banner on the BLACK ICE tab. Nothing here is downloaded or updated: a bundled
+"known bad" list would be stale the day it shipped and unverifiable offline, so the
+rules are yours alone. Press **✎ EDIT RULES** to edit the file in-app — it parses on
+every keystroke and names the line number of anything malformed before you save —
+**⚑ RULES** to reload it after editing it elsewhere (the reload is retroactive), or
+right‑click a contact to append a rule for it.
 
 ### Allow rules
 
@@ -295,12 +335,48 @@ silences a `country` or `include` hit for syncthing's traffic and nobody else's.
 things are never suppressed, because the rule an impersonator would most like you to
 write is `allow process sshd`: binary integrity flags (`✗EXE …`) and *NEW BINARY*
 observations. Right-click a contact → **Allow — stop flagging** to append an allow rule
-for its address, its network or its program. Nothing here is downloaded or updated: a bundled
-"known bad" list would be stale the day it shipped and unverifiable offline, so the
-rules are yours alone. Press **✎ EDIT RULES** to edit the file in-app — it parses on
-every keystroke and names the line number of anything malformed before you save —
-**⚑ RULES** to reload it after editing it elsewhere (the reload is retroactive), or
-right‑click a contact to append a rule for it.
+for its address, its network or its program.
+
+An allow rule can only match what the scan can see. `allow process X` does not cover a
+socket whose owner is unknown — one already in `TIME_WAIT`, or another user's socket
+when the app is not root — so a few of that program's connections can stay flagged.
+For CDN or service traffic, `allow cidr` or `allow asn` is the sturdier choice.
+
+## Findings
+
+The event log scrolls and the banner starts from zero on every launch, so something
+raised at 03:00 or while the window was minimised was easy to miss. The **FINDINGS** tab
+keeps it: one row per *thing* — this rule hit by this endpoint, this program running out
+of `/tmp`, a shell under this server — not per sighting. Repeats raise the count and move
+*Last Seen*; the wording follows the latest measurement (a beacon's period, an upload's
+size) without splitting into new rows.
+
+| severity | kinds |
+| --- | --- |
+| `ALERT` | watchlist hits, a sensitive port newly reachable from any interface |
+| `WARN` | binary integrity (`memfd`, deleted, `/tmp`), *NEW BINARY*, *SHELL UNDER* |
+| `INFO` | new network / country / parent for a program, beacons, uploads, socket health |
+
+Each finding is **open** until reviewed:
+
+- **✓ ACKNOWLEDGE** — looked at. It keeps counting if it happens again but stays reviewed,
+  so a chatty watchlist hit does not keep nagging.
+- **◷ SNOOZE 24H** — out of the way for a day. If it happened again meanwhile it comes back
+  open; if it stayed quiet it settles as acknowledged.
+- **↺ REOPEN**, **✓ ACK ALL SHOWN** (respects the filter), and right-click → *Allow — stop
+  flagging*, which appends an allow rule and acknowledges the finding. Allow is offered only
+  where an allow rule would apply — never for integrity, NEW BINARY or SHELL UNDER.
+
+Open findings are listed first, most severe first; **SHOW REVIEWED** brings back the rest.
+Double-click a row to filter CONTACTS to its address, and **⤓ EXPORT CSV** writes every
+finding with its full detail. The tab badge (`FINDINGS · 3`) and the tray pip count open
+alerts and warnings; acknowledging them puts the pip out, which it previously never did.
+
+Findings exist for the session without HISTORY. With HISTORY on they are written to the
+history database (schema v5, table `findings`) along with their review state, earlier
+sessions' findings are merged back in, they age out with the 30-day retention, and
+**⌫ FORGET ALL** deletes them too. Findings from the contact table are raised when a
+contact is judged, so while the view is frozen they arrive on the first sighting after it.
 
 ## History
 
@@ -352,28 +428,86 @@ the build then never touches `.venv` and fails if PyInstaller is missing there.
 Building deb package
 ------------- 
 
-Install required packages:
-```
-sudo apt-get install git devscripts build-essential lintian upx-ucl
-```
-Run build:
+Nothing beyond the packages above (`dpkg-deb` ships with `dpkg`):
 ```
 make deb        # or: ./build_linux_bin.sh && ./build_deb.sh
 ```
+`make deb-arm64` is the same on an arm64 host. The package installs the binary to
+`/usr/bin/blackice_traffic`, its resources to `/usr/lib/blackice_traffic/` and a menu entry
+to `/usr/share/applications/`.
 
 Building linux binary (PyInstaller) 
 ------------- 
 Run build:
 ```
-./build_linux_bin.sh
+./build_linux_bin.sh       # or: make bin
 ```
+The script writes `blackice_traffic.spec` from its PyInstaller flags and builds from it,
+leaving the system's graphics stack out of the bundle — X11/xcb, OpenGL/GBM/DRM,
+fontconfig/freetype and the C++ runtime. The GPU driver always comes from the system and
+fails to start next to older bundled copies, so the binary uses the system's; every desktop
+has them. The result is `dist/blackice_traffic`, and `make bin` also copies it to the
+project root.
 
 Building Windows binary (PyInstaller) 
 ------------- 
-Run build:
+On a Windows machine with Python and the requirements installed:
 ```
 ./build_win.cmd
 ```
+Or from Linux, with no Windows machine at all: `make windows` (below).
+
+Release builds (hermetic, docker)
+-------------
+
+```bash
+make all        # everything below
+make linux      # Linux executable + .deb
+make windows    # Windows x64 installer + portable zip
+```
+
+The only host requirement is docker. Artefacts land in `release/` with a `SHA256SUMS`:
+
+| file | what |
+| --- | --- |
+| `blackice_traffic-<ver>-linux-<arch>` | single-file Linux executable, runs on glibc ≥ 2.31 (Ubuntu 20.04+, Debian 11+, Fedora 32+) |
+| `blackice-traffic_<ver>_<arch>.deb` | the same, packaged |
+| `BlackIce-Traffic-Setup-<ver>-x64.exe` | Windows installer (NSIS): Program Files, Start menu, optional desktop shortcut, uninstaller in *Apps & features* |
+| `blackice_traffic-<ver>-windows-x64-portable.zip` | the same build without installing |
+
+What makes them hermetic:
+
+- **Pinned toolchain.** Each build runs in an image built from a base pinned by digest
+  (`packaging/images.env`), with Debian packages from `snapshot.debian.org` frozen at a fixed
+  date and every Python package — transitive ones included — pinned to one wheel by sha256
+  (`packaging/lock/linux.txt`, `packaging/lock/windows.txt`, installed with `--require-hashes`).
+  The image tag is a hash of all of that, so a changed toolchain is never mistaken for the old one.
+- **No network during the build.** The build step runs with `--network none` on a read-only
+  mount of the source, copied into the container minus `.git`, `.venv`, `build/`, `dist/` and
+  editor state. Nothing from the host's Python, venv or `PATH` is involved.
+- **Built for old systems.** The Linux build uses Debian 11 (glibc 2.31) so the executable runs on
+  older distributions than the build host. The Windows build runs the official Windows CPython
+  under Wine; PyInstaller makes a one-folder build (no unpacking to `%TEMP%` on every start, no
+  UPX), and NSIS — native on Linux — wraps it.
+- **Host graphics stack.** The Linux executable bundles Python, Qt and their libraries but
+  uses the system's X11/xcb, OpenGL/GBM/DRM, fontconfig/freetype and C++ runtime
+  (`libstdc++`, `libgcc_s`, `libexpat`, `libz`). The GPU driver always comes from the host,
+  and it fails to start next to older bundled copies (*Could not initialize GLX*). Every
+  desktop has these; the `.deb` depends on them.
+- **Smoke-tested.** Every build runs the built artefact with `--version` and `--selftest`
+  before copying it out (the Windows one under Wine), and fails if it crashes.
+
+The first run builds the two toolchain images (a few minutes; the Wine image is ~4 GB) and
+later runs reuse them. To move to new dependency versions, edit `requirements.txt` and run
+`make lock` (needs network), then commit the updated lock files; to move the base images or
+the Debian snapshot, edit `packaging/images.env`.
+
+Limits worth knowing: what is built is the working tree as it is, uncommitted changes
+included, so build releases from a clean checkout. The MaxMind databases are bundled when
+present in the project root, as with `make deb`, and their licence restricts redistribution.
+The Windows build leaves out PyQt6-WebEngine, so the MAP tab offers the offline map only.
+The artefacts are not code-signed, so Windows SmartScreen will warn on first run, and they are
+not yet byte-for-byte reproducible between runs (PyInstaller embeds build paths and times).
 
 ---
 
@@ -475,9 +609,16 @@ Docker is not required to develop.
 ```
 blackice_traffic.py   launcher (and a compatibility module re-exporting every name)
 blackice/
-  core/   scanner, history store, detectors, rules, process tree, timeline — no Qt
-  ui/     PyQt6 tabs, painted widgets, background threads (scanner, resolver, store writer)
+  core/   scanner, close events (ss -E), DNS names, history store, detectors, rules,
+          findings, process tree, timeline — no Qt
+  ui/     PyQt6 tabs (incl. FINDINGS), painted widgets, background threads
+          (scanner, resolver, store writer)
   cli/    --headless / --json / --watch / --selftest and main()
+tests/    unit suite (unittest, offscreen Qt); e2e/ hermetic docker suite;
+          mmdb_writer.py writes synthetic GeoLite2 databases for the GeoIP tests
+packaging/  release builds: pinned images (images.env), dependency locks (lock/),
+          Dockerfiles, build scripts, the Windows installer script (windows/installer.nsi)
+build_linux_bin.sh, build_deb.sh, build_win.cmd   local (non-docker) builds
 ```
 
 `core` and `cli` never import PyQt6, so `--headless`, `--watch` and `--selftest` run on a

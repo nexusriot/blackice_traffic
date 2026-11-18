@@ -1,7 +1,7 @@
 VERSION := $(shell sed -n 's/^APP_VERSION *= *"\(.*\)".*/\1/p' blackice/__init__.py)
 HOST_ARCH := $(shell dpkg --print-architecture 2>/dev/null || uname -m)
 
-.PHONY: all venv bin deb deb-amd64 deb-arm64 test test-e2e clean distclean help
+.PHONY: all linux windows lock venv bin deb deb-amd64 deb-arm64 test test-e2e clean distclean help
 
 help:
 	@echo "blackice_traffic build targets:"
@@ -12,6 +12,13 @@ help:
 	@echo "  make deb         - build .deb for host arch ($(HOST_ARCH))"
 	@echo "  make deb-amd64   - build amd64 .deb (must run on amd64)"
 	@echo "  make deb-arm64   - build arm64 .deb (must run on arm64)"
+	@echo ""
+	@echo "Release builds (hermetic: pinned docker images, no network during the build):"
+	@echo "  make all         - every release artefact below, into release/"
+	@echo "  make linux       - Linux executable + .deb ($(HOST_ARCH), glibc >= 2.31)"
+	@echo "  make windows     - Windows x64 installer (NSIS) + portable zip, built under Wine"
+	@echo "  make lock        - re-resolve the hash-pinned dependency locks (needs network)"
+	@echo ""
 	@echo "  make clean       - remove build artifacts"
 	@echo "  make distclean   - also remove ./.venv"
 	@echo ""
@@ -55,8 +62,23 @@ deb-arm64: bin
 	fi
 	./build_deb_arm64.sh
 
+# ---- release builds (packaging/) -------------------------------------------
+# Each runs in a digest-pinned image with hash-pinned dependencies and
+# --network none; the only host requirement is docker. See packaging/build.sh.
+
+all: linux windows
+
+linux:
+	./packaging/build.sh linux
+
+windows:
+	./packaging/build.sh windows
+
+lock:
+	./packaging/lock.sh
+
 clean:
-	rm -rf build/ dist/ .ruff_cache/ .pytest_cache/
+	rm -rf build/ dist/ release/ .ruff_cache/ .pytest_cache/ htmlcov/ .coverage .coverage.*
 	find . -path ./.venv -prune -o -type d -name __pycache__ -exec rm -rf {} +
 	rm -f blackice-traffic_*.deb *.spec blackice_traffic
 

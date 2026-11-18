@@ -19,6 +19,16 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+# A windowed (no-console) Windows build starts with sys.stdout/stderr = None,
+# so the first print from --version, --selftest or --headless raised and the
+# process died with nothing to show for it. BLACKICE_OUTPUT names a file to
+# write that output to instead (the release smoke test reads it); otherwise
+# it is discarded and only the exit code speaks.
+for _stream in ("stdout", "stderr"):
+    if getattr(sys, _stream) is None:
+        _target = os.environ.get("BLACKICE_OUTPUT") or os.devnull
+        setattr(sys, _stream, open(_target, "a", encoding="utf-8", errors="replace"))
+
 _CORE = ("util", "geo", "model", "lifecycle", "rules", "rdns", "proctraffic",
          "detect", "store", "scanner", "aggregate", "proctree", "timeline")
 _UI = ("theme", "config", "workers", "widgets", "dashboard", "listeners_tab",
