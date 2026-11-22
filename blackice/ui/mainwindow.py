@@ -27,7 +27,7 @@ from blackice.ui.listeners_tab import ListenersTab
 from blackice.ui.proctree_tab import ProcessTreeTab
 from blackice.ui.map_tab import HAVE_WEBENGINE, MapTab, QtWebEngineWidgets
 from blackice.ui.stats_tab import StatsTab
-from blackice.ui.theme import HackerFont, tray_icon
+from blackice.ui.theme import HackerFont, fit_to_screen, is_compact, tray_icon
 from blackice.ui.widgets import MonitoringHealthIndicator
 from blackice.ui.workers import ConnScanner, RDnsResolver, StoreWriter, ThreadBridge, TrafficPoller
 
@@ -42,7 +42,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cfg = config if config is not None else AppConfig()
         self.store = store if store is not None else SessionStore()
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION} ({APP_BUILD}) — Traffic Visualizer")
-        self.resize(1200, 780)
+        self.compact = is_compact()
+        fit_to_screen(self, 1200, 780)
+        self.setMinimumSize(320, 240)
 
         self.setStyleSheet("""
             QMainWindow { background: #050a06; }
@@ -56,6 +58,12 @@ class MainWindow(QtWidgets.QMainWindow):
         """)
 
         self.tabs = QtWidgets.QTabWidget()
+        self.tabs.setUsesScrollButtons(True)
+        self.tabs.setElideMode(Qt.TextElideMode.ElideNone)
+        if self.compact:
+            self.tabs.tabBar().setStyleSheet(
+                "QTabBar::tab { padding: 4px 7px; font-size: 9pt; }"
+                "QTabBar::scroller { width: 20px; }")
         self.setCentralWidget(self.tabs)
 
         self.dash = BlackIceDashboard()
@@ -708,7 +716,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         screen = QtGui.QGuiApplication.primaryScreen()
         if screen is not None:
-            self.resize(1200, 780)
+            fit_to_screen(self, 1200, 780)
             self.move(screen.availableGeometry().center() - self.rect().center())
 
     def _ui_tick(self):
@@ -984,5 +992,9 @@ def run_gui() -> int:
     w = MainWindow()
     if icon_path:
         w.setWindowIcon(QtGui.QIcon(icon_path))
-    w.show()
+    if w.compact:
+        # A handheld panel has no room for window chrome or free placement.
+        w.showMaximized()
+    else:
+        w.show()
     return app.exec()

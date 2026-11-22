@@ -42,7 +42,7 @@ real peer.</sub>
 ---
 ## Features
 
-Current release: **0.20.0** — the FINDINGS tab (everything the detectors raised, kept until
+Current release: **0.21.0** — compact layout for small screens such as the uConsole (1280x720); 0.20.0 added the FINDINGS tab (everything the detectors raised, kept until
 reviewed) and hermetic release builds: `make all` produces the Linux executable, the `.deb` and
 a Windows installer from pinned docker images.
 

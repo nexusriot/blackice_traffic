@@ -15,7 +15,7 @@ from blackice.core.detect import (NEW_DESTINATION_FLOOR, BeaconDetector, Parenta
 from blackice.core.findings import contact_findings
 from blackice.core.rules import FIREWALL_SYNTAXES, RULE_KINDS, RuleSet, WATCHLIST_TEMPLATE, firewall_rule
 from blackice.core.util import _stamp, csv_safe, human_bytes, ip_sort_key, is_privateish, port_service, rollup_counts
-from blackice.ui.theme import AMBER, BG, HackerFont, PHOSPHOR, PHOSPHOR_DIM, RED, _hacker_button, state_color
+from blackice.ui.theme import AMBER, BG, HackerFont, PHOSPHOR, fit_to_screen, PHOSPHOR_DIM, RED, _hacker_button, state_color
 
 
 class ContactSortProxy(QtCore.QSortFilterProxyModel):
@@ -47,7 +47,7 @@ class WatchlistDialog(QtWidgets.QDialog):
         super().__init__(parent)
         self.path = path
         self.setWindowTitle(f"{APP_NAME} — watchlist rules")
-        self.resize(760, 560)
+        fit_to_screen(self, 760, 560)
         self.setStyleSheet("QDialog { background:#050a06; }")
 
         self.header = QtWidgets.QLabel(f"⚑ {path}")

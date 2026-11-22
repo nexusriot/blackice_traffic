@@ -156,7 +156,7 @@ class Oscilloscope(QtWidgets.QWidget):
     """Hacker-style bandwidth waveform (RX/TX)."""
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumHeight(180)
+        self.setMinimumHeight(90)
         self._rx = [0.0] * 240
         self._tx = [0.0] * 240
         self._max = 1.0
@@ -221,7 +221,7 @@ class HistoryGraph(QtWidgets.QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumHeight(220)
+        self.setMinimumHeight(120)
         self._window = 300
         self._data: Dict[str, collections.deque] = {}
         self._selected_iface = "ALL"
@@ -425,7 +425,7 @@ class RollupPanel(QtWidgets.QWidget):
         self.title = title
         self._rows: List[Tuple[str, int]] = []
         self._fmt = str
-        self.setMinimumHeight(140)
+        self.setMinimumHeight(90)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setToolTip("Click a row to filter the contact table by it")
 

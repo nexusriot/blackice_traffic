@@ -1,7 +1,7 @@
 VERSION := $(shell sed -n 's/^APP_VERSION *= *"\(.*\)".*/\1/p' blackice/__init__.py)
 HOST_ARCH := $(shell dpkg --print-architecture 2>/dev/null || uname -m)
 
-.PHONY: all linux windows lock venv bin deb deb-amd64 deb-arm64 test test-e2e clean distclean help
+.PHONY: all linux linux-arm64 windows lock venv bin deb deb-amd64 deb-arm64 test test-e2e clean distclean help
 
 help:
 	@echo "blackice_traffic build targets:"
@@ -11,11 +11,12 @@ help:
 	@echo "  make bin         - build standalone binary via PyInstaller (host arch: $(HOST_ARCH))"
 	@echo "  make deb         - build .deb for host arch ($(HOST_ARCH))"
 	@echo "  make deb-amd64   - build amd64 .deb (must run on amd64)"
-	@echo "  make deb-arm64   - build arm64 .deb (must run on arm64)"
+	@echo "  make deb-arm64   - build arm64 .deb (native on arm64, else emulated via docker)"
 	@echo ""
 	@echo "Release builds (hermetic: pinned docker images, no network during the build):"
 	@echo "  make all         - every release artefact below, into release/"
 	@echo "  make linux       - Linux executable + .deb ($(HOST_ARCH), glibc >= 2.31)"
+	@echo "  make linux-arm64 - the same for arm64 (uConsole), emulated under qemu on x86_64: slow"
 	@echo "  make windows     - Windows x64 installer (NSIS) + portable zip, built under Wine"
 	@echo "  make lock        - re-resolve the hash-pinned dependency locks (needs network)"
 	@echo ""
@@ -56,11 +57,15 @@ deb-amd64: bin
 	fi
 	./build_deb.sh
 
+# On an arm64 host this is a native build; anywhere else it hands over to the
+# emulated container build (make linux-arm64), which needs docker + qemu.
+ifeq ($(HOST_ARCH),arm64)
 deb-arm64: bin
-	@if [ "$(HOST_ARCH)" != "arm64" ]; then \
-		echo "ERROR: deb-arm64 must be built on an arm64 host (current: $(HOST_ARCH))"; exit 1; \
-	fi
 	./build_deb_arm64.sh
+else
+deb-arm64: linux-arm64
+	@echo "arm64 .deb is in release/ (built under qemu; host is $(HOST_ARCH))"
+endif
 
 # ---- release builds (packaging/) -------------------------------------------
 # Each runs in a digest-pinned image with hash-pinned dependencies and
@@ -70,6 +75,12 @@ all: linux windows
 
 linux:
 	./packaging/build.sh linux
+
+# arm64 on an x86_64 host runs the whole build under qemu (needs binfmt,
+# see packaging/build.sh) and takes many times longer than the native build,
+# so it is not part of `make all`.
+linux-arm64:
+	./packaging/build.sh linux-arm64
 
 windows:
 	./packaging/build.sh windows

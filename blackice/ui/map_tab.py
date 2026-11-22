@@ -698,7 +698,7 @@ class MapTab(QtWidgets.QWidget):
         self.replay_label = QtWidgets.QLabel("")
         self.replay_label.setFont(HackerFont.mono(9))
         self.replay_label.setStyleSheet("color:#ffcc33;")
-        self.replay_label.setMinimumWidth(230)
+        self.replay_label.setMinimumWidth(150)
         self._replay_timer = QtCore.QTimer(self)
         self._replay_timer.setInterval(self.TICK_MS)
         self._replay_timer.timeout.connect(self._replay_tick)

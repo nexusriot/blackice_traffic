@@ -24,6 +24,31 @@ RED = QtGui.QColor("#ff3355")
 AMBER = QtGui.QColor("#ffcc33")
 
 
+def is_compact() -> bool:
+    """True on a small panel such as the 1280x720 uConsole screen.
+
+    BLACKICE_COMPACT=1/0 forces it either way."""
+    import os
+    forced = os.environ.get("BLACKICE_COMPACT")
+    if forced in ("0", "1"):
+        return forced == "1"
+    screen = QtGui.QGuiApplication.primaryScreen()
+    if screen is None:
+        return False
+    g = screen.availableGeometry()
+    return g.width() <= 1366 or g.height() <= 800
+
+
+def fit_to_screen(widget, width: int, height: int):
+    """Resize to the wanted size, but never larger than the usable screen."""
+    screen = QtGui.QGuiApplication.primaryScreen()
+    if screen is not None:
+        g = screen.availableGeometry()
+        width = min(width, max(320, g.width() - 8))
+        height = min(height, max(240, g.height() - 8))
+    widget.resize(width, height)
+
+
 class HackerFont:
     @staticmethod
     def mono(size=11, bold=False):
@@ -91,11 +116,11 @@ def tray_icon(alert: bool = False) -> QtGui.QIcon:
 
 def _hacker_button(text: str, checkable: bool = False) -> QtWidgets.QPushButton:
     b = QtWidgets.QPushButton(text)
-    b.setFont(HackerFont.mono(10))
+    b.setFont(HackerFont.mono(9 if is_compact() else 10))
     b.setCheckable(checkable)
-    b.setStyleSheet(
-        "QPushButton { background:#07100a; color:#00ff66; border:1px solid #0b2a12; padding:6px 10px; }"
+    b.setStyleSheet((
+        "QPushButton { background:#07100a; color:#00ff66; border:1px solid #0b2a12; padding:%s; }"
         "QPushButton:hover { border:1px solid #00ff66; }"
         "QPushButton:checked { background:#0b2a12; border:1px solid #00ff66; }"
-    )
+    ) % ("3px 6px" if is_compact() else "6px 10px"))
     return b

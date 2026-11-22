@@ -6,6 +6,7 @@
 # --network none, so nothing it produces can depend on what an index served
 # that day.
 ARG BASE
+ARG LOCK=linux
 FROM ${BASE}
 
 # apt from snapshot.debian.org at a fixed moment (packaging/images.env), so
@@ -39,7 +40,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libxcb-xkb1 \
  && rm -rf /var/lib/apt/lists/*
 
-COPY lock/linux.txt /tmp/lock.txt
+ARG LOCK
+COPY lock/${LOCK}.txt /tmp/lock.txt
 RUN pip install --no-cache-dir --disable-pip-version-check --root-user-action=ignore \
       --require-hashes --no-deps --only-binary=:all: -r /tmp/lock.txt \
  && rm /tmp/lock.txt

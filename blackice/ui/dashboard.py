@@ -7,7 +7,7 @@ from PyQt6 import QtCore, QtGui, QtWidgets
 
 from blackice import APP_BUILD, APP_VERSION
 from blackice.core.util import human_bps, human_bytes, is_loopback_nic, is_virtual_nic
-from blackice.ui.theme import BG, FX_LEVELS, HackerFont, _hacker_button
+from blackice.ui.theme import BG, FX_LEVELS, HackerFont, _hacker_button, is_compact
 from blackice.ui.widgets import ConsoleLog, MatrixRain, Oscilloscope, ScanlinesOverlay, StateBar
 
 
@@ -28,6 +28,7 @@ class BlackIceDashboard(QtWidgets.QWidget):
 
     def __init__(self):
         super().__init__()
+        self.compact = is_compact()
 
         self.setAutoFillBackground(True)
         pal = self.palette()
@@ -41,7 +42,7 @@ class BlackIceDashboard(QtWidgets.QWidget):
         self.version = QtWidgets.QLabel(f"v{APP_VERSION} · {APP_BUILD}")
         self.version.setFont(HackerFont.mono(9))
         self.version.setStyleSheet("color:#00aa44;")
-        self.title.setFont(HackerFont.mono(16, bold=True))
+        self.title.setFont(HackerFont.mono(12 if self.compact else 16, bold=True))
         self.title.setStyleSheet("color: #00ff66; letter-spacing: 1px;")
 
         # What this line used to claim — "PASSIVE SNIFF", "SHIELD: SYN-FILTER
@@ -52,6 +53,10 @@ class BlackIceDashboard(QtWidgets.QWidget):
         self.sub = QtWidgets.QLabel(self.STATUS_BASE)
         self.sub.setFont(HackerFont.mono(10))
         self.sub.setStyleSheet("color: #00aa44;")
+        self.sub.setWordWrap(True)
+        self.sub.setMinimumWidth(0)
+        if self.compact:
+            self.sub.setFont(HackerFont.mono(8))
         self._status: "collections.OrderedDict[str, str]" = collections.OrderedDict()
 
         self.scope = Oscilloscope(self)
@@ -65,8 +70,9 @@ class BlackIceDashboard(QtWidgets.QWidget):
 
         self.rx_lbl = QtWidgets.QLabel("RX: 0 b/s")
         self.tx_lbl = QtWidgets.QLabel("TX: 0 b/s")
-        self.rx_lbl.setFont(HackerFont.mono(12, bold=True))
-        self.tx_lbl.setFont(HackerFont.mono(12, bold=True))
+        _mf = 10 if self.compact else 12
+        self.rx_lbl.setFont(HackerFont.mono(_mf, bold=True))
+        self.tx_lbl.setFont(HackerFont.mono(_mf, bold=True))
         self.rx_lbl.setStyleSheet("color: #00ff66;")
         self.tx_lbl.setStyleSheet("color: #ffcc33;")
         # Reserve the widest reading up front. Without it the label is sized by
@@ -123,7 +129,7 @@ class BlackIceDashboard(QtWidgets.QWidget):
         )
         self.history_btn.toggled.connect(self.historyToggled.emit)
 
-        self.hide_virtual = QtWidgets.QCheckBox("HIDE VIRTUAL NICS")
+        self.hide_virtual = QtWidgets.QCheckBox("HIDE VIRT" if self.compact else "HIDE VIRTUAL NICS")
         self.hide_virtual.setFont(HackerFont.mono(9))
         self.hide_virtual.setToolTip(
             "Exclude docker/veth/bridge/tunnel interfaces, whose bytes are usually\n"
@@ -155,6 +161,9 @@ class BlackIceDashboard(QtWidgets.QWidget):
         self.log = ConsoleLog()
 
         top = QtWidgets.QHBoxLayout()
+        # On a small panel the controls do not fit on one line, so the
+        # toggles drop to a second row instead of forcing the window wider.
+        top2 = QtWidgets.QHBoxLayout() if self.compact else top
         top.addWidget(self.title)
         top.addSpacing(12)
         top.addWidget(self.version)
@@ -178,25 +187,31 @@ class BlackIceDashboard(QtWidgets.QWidget):
         top.addWidget(scan_lbl)
         top.addWidget(self.scan_combo)
         top.addSpacing(12)
-        top.addWidget(self.freeze_btn)
-        top.addWidget(self.tray_btn)
-        top.addWidget(self.config_btn)
-        top.addWidget(self.history_btn)
-        top.addWidget(self.snapshot_btn)
+        if self.compact:
+            top2.addStretch(1)
+        top2.addWidget(self.freeze_btn)
+        top2.addWidget(self.tray_btn)
+        top2.addWidget(self.config_btn)
+        top2.addWidget(self.history_btn)
+        top2.addWidget(self.snapshot_btn)
 
         meters = QtWidgets.QHBoxLayout()
         meters.addWidget(self.rx_lbl)
-        meters.addSpacing(20)
+        meters.addSpacing(8 if self.compact else 20)
         meters.addWidget(self.tx_lbl)
         meters.addStretch(1)
         meters.addWidget(self.totals_lbl)
 
         layout = QtWidgets.QVBoxLayout(self)
-        layout.setContentsMargins(12, 12, 12, 12)
+        m = 6 if self.compact else 12
+        layout.setContentsMargins(m, m, m, m)
+        layout.setSpacing(3 if self.compact else 6)
         layout.addLayout(top)
+        if self.compact:
+            layout.addLayout(top2)
         layout.addWidget(self.sub)
         layout.addWidget(self.alert_lbl)
-        layout.addSpacing(6)
+        layout.addSpacing(0 if self.compact else 6)
         layout.addLayout(meters)
         layout.addWidget(self.scope, 1)
         layout.addWidget(self.states)
