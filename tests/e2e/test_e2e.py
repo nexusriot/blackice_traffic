@@ -284,7 +284,7 @@ class TestGeoipEndToEnd(E2ECase):
     def test_the_window_maps_a_located_contact(self):
         if not self.have_peer:
             self.skipTest("needs NET_ADMIN to park a public-looking address on lo")
-        from blackice.core import geo
+        from blackice.core.sensors import geo
         server = self.sockets.listen(8444, host=GEO_PEER)
         self.sockets.connect(GEO_PEER, 8444)
         self.sockets.accept(server)

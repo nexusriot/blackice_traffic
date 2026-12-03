@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Tuple
 
 
-from blackice.core.util import normalize_ip
+from blackice.util.net import normalize_ip
 
 
 RULE_KINDS = ("cidr", "port", "asn", "country", "process", "host", "include")

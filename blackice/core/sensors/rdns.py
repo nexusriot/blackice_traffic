@@ -6,7 +6,7 @@ import time
 from typing import Optional, Tuple
 
 
-from blackice.core.util import normalize_ip
+from blackice.util.net import normalize_ip
 
 
 class RDnsCache:

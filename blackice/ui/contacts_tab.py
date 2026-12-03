@@ -11,10 +11,13 @@ from PyQt6.QtCore import Qt
 
 from blackice import APP_NAME
 from blackice.core.detect import (NEW_DESTINATION_FLOOR, BeaconDetector, ParentageBaseline,
-                                   ProcessBaseline, shell_under_service, upload_to_new_destination)
-from blackice.core.findings import contact_findings
+                                   ProcessBaseline)
+from blackice.core.engine import DetectionEngine
+from blackice.core.findings import as_record
 from blackice.core.rules import FIREWALL_SYNTAXES, RULE_KINDS, RuleSet, WATCHLIST_TEMPLATE, firewall_rule
-from blackice.core.util import _stamp, csv_safe, human_bytes, ip_sort_key, is_privateish, port_service, rollup_counts
+from blackice.core.rollup import rollup_counts
+from blackice.util.fmt import _stamp, csv_safe, human_bytes
+from blackice.util.net import ip_sort_key, port_service
 from blackice.ui.theme import AMBER, BG, HackerFont, PHOSPHOR, fit_to_screen, PHOSPHOR_DIM, RED, _hacker_button, state_color
 
 
@@ -181,12 +184,15 @@ class ConnectionsTab(QtWidgets.QWidget):
     #: (endpoint, what is unusual about it) — a measurement, not a verdict,
     #: so it goes to the event log rather than the watchlist banner
     anomalyNoticed = QtCore.pyqtSignal(str, str)
-    #: [record() kwargs] for the FINDINGS tab — the same events as
-    #: alertRaised/anomalyNoticed, structured instead of joined into text
+    #: [record() kwargs] of sightings the engine has just recorded — the same
+    #: events as alertRaised/anomalyNoticed, structured instead of joined into text
     findingsRaised = QtCore.pyqtSignal(list)
 
-    def __init__(self):
+    def __init__(self, engine: Optional[DetectionEngine] = None):
         super().__init__()
+        #: judges every contact and keeps the findings; shared with the main
+        #: window (and so with uploads, exposure and socket health) when given
+        self.engine = engine if engine is not None else DetectionEngine()
 
         self.setAutoFillBackground(True)
         pal = self.palette()
@@ -272,20 +278,41 @@ class ConnectionsTab(QtWidgets.QWidget):
 
         self._rows: Dict[str, int] = {}
         self._points: Dict[str, dict] = {}
-        self.rules = RuleSet()
-        self.baseline: Optional[set] = None
-        self.process_baseline: Optional[ProcessBaseline] = None
-        self.parentage_baseline: Optional[ParentageBaseline] = None
-        self.beacons = BeaconDetector()
         self._fcrdns: Dict[str, bool] = {}
         self.resolve_hosts = True
 
+    # ---- judging state (lives in the engine) --------------------------------
+
+    @property
+    def rules(self) -> RuleSet:
+        return self.engine.rules
+
+    @rules.setter
+    def rules(self, rules: RuleSet):
+        self.engine.rules = rules
+
+    @property
+    def beacons(self) -> BeaconDetector:
+        return self.engine.beacons
+
+    @property
+    def baseline(self) -> Optional[set]:
+        return self.engine.baseline
+
+    @property
+    def process_baseline(self) -> Optional[ProcessBaseline]:
+        return self.engine.process_baseline
+
+    @property
+    def parentage_baseline(self) -> Optional[ParentageBaseline]:
+        return self.engine.parentage_baseline
+
     # ---- inputs ---------------------------------------------------------
 
-    def set_rules(self, rules: RuleSet):
-        """Swap the watchlist and re-flag every row already on screen, so a
-        reload is retroactive instead of only affecting future contacts."""
-        self.rules = rules
+    def rejudge_all(self):
+        """Re-judge every row on screen: rules reloaded, history switched on
+        or off. Retroactive, so turning HISTORY on mid-session does not leave
+        what is already on screen permanently unflagged."""
         for key, point in self._points.items():
             row = self._rows.get(key)
             if row is None:
@@ -293,49 +320,42 @@ class ConnectionsTab(QtWidgets.QWidget):
             self._judge(key, point)
             self._apply_flags(row, point)
 
+    def set_rules(self, rules: RuleSet):
+        """Swap the watchlist and re-flag every row already on screen, so a
+        reload is retroactive instead of only affecting future contacts."""
+        self.engine.rules = rules
+        self.rejudge_all()
+
     def _judge(self, key: str, point: dict):
-        """Everything the rules and detectors say about one contact, with the
-        allow rules applied last so they cover every channel at once: the
-        watchlist, the behavioural baseline and the beacon detector. The
-        beacon detector keeps measuring underneath, so deleting the allow
-        rule brings the report straight back."""
-        point["allow"] = self.rules.allowed(point)
-        point["watch"] = self.rules.match(point)
-        anomaly = self.process_baseline.judge(point) if self.process_baseline else []
-        if self.parentage_baseline is not None:
-            anomaly += self.parentage_baseline.judge(point)
-        anomaly += shell_under_service(point.get("lineage"))
-        # Reads NEW / NEW FOR, so it goes after the baselines have spoken.
-        anomaly += upload_to_new_destination(dict(point, anomaly=anomaly))
-        point["anomaly"] = self.rules.filter_observations(point, anomaly)
-        point["beacon"] = None if point["allow"] else self.beacons.verdict(key)
+        """Everything the rules and detectors say about one contact — the
+        same judgement headless runs make (DetectionEngine.judge)."""
+        self.engine.judge(key, point)
 
     def set_baseline(self, baseline: Optional[set]):
-        """Addresses seen in earlier sessions. Anything outside it is NEW.
+        """Addresses seen in earlier sessions. Anything outside it is NEW."""
+        self.engine.baseline = baseline
+        self.rejudge_all()
 
-        Rows collected before history was switched on are re-judged here:
-        otherwise turning the toggle on mid-session leaves whatever is already
-        on screen permanently unflagged."""
-        self.baseline = baseline
-        for key, point in self._points.items():
-            row = self._rows.get(key)
-            if row is None:
-                continue
-            point["new"] = bool(baseline is not None
-                                and point.get("ip") not in baseline
-                                and not is_privateish(str(point.get("ip", ""))))
-            self._apply_flags(row, point)
+    def set_process_baseline(self, baseline: Optional["ProcessBaseline"]):
+        """Swap the learned per-process profile and re-judge what is on screen."""
+        self.engine.process_baseline = baseline
+        self.rejudge_all()
 
-    def observe_only(self, points: List[dict]):
-        """Feed the rhythm detector without touching the table.
+    def set_parentage_baseline(self, baseline: Optional["ParentageBaseline"]):
+        """Who normally starts each program; retroactive like the others."""
+        self.engine.parentage_baseline = baseline
+        self.rejudge_all()
 
-        Used while the view is frozen. A beacon is measured from the gaps
-        between sightings, so a gap that exists only because somebody held
-        the view still would wreck the measurement."""
-        for p in points:
-            key = f"{p.get('proto', '?')}:{p.get('ip', '?')}:{int(p.get('port', 0))}"
-            if p.get("lifecycle", "opened") == "opened":
-                self.beacons.observe(key, float(p.get("ts", time.time())))
+    def observe_only(self, points: List[dict]) -> List[dict]:
+        """Judge and record without touching the table — used while the view
+        is frozen. The detectors keep measuring (a beacon is measured from
+        the gaps between sightings, and a gap that exists only because
+        somebody held the view still would wreck it), and findings keep
+        arriving; the rows catch up on the first scan after the freeze."""
+        sightings = self.engine.observe([dict(p) for p in points])
+        if sightings:
+            self.findingsRaised.emit([as_record(s) for s in sightings])
+        return sightings
 
     def _on_filter_typed(self, text: str):
         """Typing in the box always means a plain search over every column;
@@ -363,28 +383,6 @@ class ConnectionsTab(QtWidgets.QWidget):
             self.proxy.setFilterFixedString(text)
         self._update_count()
 
-    def set_process_baseline(self, baseline: Optional["ProcessBaseline"]):
-        """Swap the learned per-process profile and re-judge what is on
-        screen, so enabling history mid-session is retroactive — the same
-        contract set_baseline() already keeps for the NEW flag."""
-        self.process_baseline = baseline
-        for key, point in self._points.items():
-            row = self._rows.get(key)
-            if row is None:
-                continue
-            self._judge(key, point)
-            self._apply_flags(row, point)
-
-    def set_parentage_baseline(self, baseline: Optional["ParentageBaseline"]):
-        """Who normally starts each program; retroactive like the others."""
-        self.parentage_baseline = baseline
-        for key, point in self._points.items():
-            row = self._rows.get(key)
-            if row is None:
-                continue
-            self._judge(key, point)
-            self._apply_flags(row, point)
-
     def _announce_new(self, key: str, point: dict):
         """Emit observations this contact has not reported before."""
         noticed = point.setdefault("noticed", [])
@@ -395,8 +393,11 @@ class ConnectionsTab(QtWidgets.QWidget):
             self._raise_findings(point, fresh)
 
     def _raise_findings(self, point: dict, labels: List[str], kind: Optional[str] = None):
-        if labels:
-            self.findingsRaised.emit(contact_findings(point, labels, kind))
+        """Record late findings (a hostname arrived, an upload grew) in the
+        engine and tell whoever listens."""
+        sightings = self.engine.record_contact(point, labels, kind)
+        if sightings:
+            self.findingsRaised.emit([as_record(s) for s in sightings])
 
     def _raise_watch(self, point: dict):
         self.alertRaised.emit(f"{point.get('ip')}:{point.get('port')}", ", ".join(point["watch"]))
@@ -494,7 +495,10 @@ class ConnectionsTab(QtWidgets.QWidget):
         return (human_bytes(n) if n else "—"), n
 
     def set_peer_io(self, totals: Dict[str, Tuple[int, int]]):
-        """Fill the RX/TX columns from the kernel's per-socket counters."""
+        """Fill the RX/TX columns from the kernel's per-socket counters, and
+        pass the totals on to the engine (remembered for judging, increments
+        recorded to history)."""
+        self.engine.update_bytes(totals)
         for key, (rx, tx) in (totals or {}).items():
             point = self._points.get(key)
             row = self._rows.get(key)
@@ -569,77 +573,68 @@ class ConnectionsTab(QtWidgets.QWidget):
 
     def add_points(self, points: List[dict]):
         unresolved: List[str] = []
-        sightings: List[dict] = []  # one findingsRaised per scan, not per contact
+        # What this table knows that the scan does not: the PTR name and its
+        # confirmation arrive later, on their own threads.
+        prepared: List[Tuple[dict, dict]] = []
         for p in points:
+            ip = p.get("ip", "?")
+            label = p.get("label", "")
+            point = dict(p)
+            point["location"] = p.get("location") or (
+                label.split("—", 1)[1].strip() if "—" in label else label)
+            point["host"] = p.get("host", "") or ""
+            if ip in self._fcrdns:
+                point["fcrdns"] = self._fcrdns[ip]
+            if self.resolve_hosts and not point["host"]:
+                unresolved.append(ip)
+            existing = self._points.get(f"{p.get('proto', '?')}:{ip}:{int(p.get('port', 0))}")
+            if existing is not None:
+                point["host"] = point["host"] or existing.get("host", "")
+                if point.get("fcrdns") is None:
+                    point["fcrdns"] = existing.get("fcrdns")
+                for field in ("rx_bytes", "tx_bytes"):
+                    point.setdefault(field, existing.get(field, 0))
+                point["domain"] = point.get("domain") or existing.get("domain", "")
+            prepared.append((p, point))
+        # The engine judges and records the whole scan: rules, baselines,
+        # beacons, findings, history. The FINDINGS tab hears every sighting,
+        # so its count and last-seen keep moving while a contact keeps doing it.
+        sightings = self.engine.observe([point for _p, point in prepared])
+
+        for p, point in prepared:
             proto = p.get("proto", "?")
             ip = p.get("ip", "?")
             port = int(p.get("port", 0))
-            label = p.get("label", "")
-            location = p.get("location") or (
-                label.split("—", 1)[1].strip() if "—" in label else label)
             ts = float(p.get("ts", time.time()))
             ts_str = time.strftime("%H:%M:%S", time.localtime(ts))
             key = f"{proto}:{ip}:{port}"
             process = p.get("process", "")
             asn = p.get("asn", "")
             state = str(p.get("state", "") or "")
-            host = p.get("host", "") or ""
+            location = point["location"]
             svc = port_service(port)
             port_svc = f"{port} · {svc}" if svc else str(port)
-
-            point = dict(p)
-            point["location"] = location
-            point["host"] = host
-            if ip in self._fcrdns:
-                point["fcrdns"] = self._fcrdns[ip]
-            if self.resolve_hosts and not host:
-                unresolved.append(ip)
-            # Count new socket lifetimes, never periodic refreshes of an open socket.
-            if p.get("lifecycle", "opened") == "opened":
-                self.beacons.observe(key, ts)
-
             existing = self._points.get(key)
             noticed = list(existing.get("noticed", [])) if existing else []
-            if existing is not None:
-                point["new"] = existing.get("new", False)
-                point["host"] = point["host"] or existing.get("host", "")
-                if point.get("fcrdns") is None:
-                    point["fcrdns"] = existing.get("fcrdns")
-                for field in ("rx_bytes", "tx_bytes"):
-                    point[field] = existing.get(field, 0)
-                for field in ("parent", "lineage", "domain"):
-                    point[field] = point.get(field) or existing.get(field, "")
-            else:
-                point["new"] = bool(self.baseline is not None
-                                    and ip not in self.baseline
-                                    and not is_privateish(ip))
-            self._judge(key, point)
 
             # Say each thing once: a persistent contact is re-seen every
             # twenty seconds and must not re-announce itself every time.
-            fresh, found = [], []
+            fresh = []
             proc = process or (existing or {}).get("process", "") or "?"
-            # (log text, finding label): exe flags read "EXE IN /tmp (curl)"
-            # in the log, but the finding keeps the program in its own column.
-            observations = [(lbl, lbl) for lbl in point["anomaly"]]
-            observations += [(f"{lbl} ({proc})", lbl) for lbl in point.get("exe_flags") or []]
+            # Log text: exe flags read "EXE IN /tmp (curl)" in the log, while
+            # the finding keeps the program in its own column.
+            observations = list(point["anomaly"])
+            observations += [f"{lbl} ({proc})" for lbl in point.get("exe_flags") or []]
             if point["beacon"]:
-                text = BeaconDetector.describe(point["beacon"])
-                observations.append((text, text))
-            for text, label in observations:
+                observations.append(BeaconDetector.describe(point["beacon"]))
+            for text in observations:
                 if text not in noticed:
                     noticed.append(text)
                     fresh.append(text)
-                    found.append(label)
             point["noticed"] = noticed
             self._points[key] = point
             if fresh:
                 self.anomalyNoticed.emit(f"{ip}:{port}", ", ".join(fresh))
-            # The log says each thing once; the FINDINGS tab hears every
-            # sighting, so its count and last-seen keep moving while the
-            # contact keeps doing it.
-            sightings += contact_findings(point, point["watch"], "watchlist")
-            sightings += contact_findings(point, [label for _text, label in observations])
 
             if key in self._rows:
                 src_row = self._rows[key]
@@ -690,7 +685,7 @@ class ConnectionsTab(QtWidgets.QWidget):
                 self.alertRaised.emit(f"{ip}:{port}", ", ".join(point["watch"]))
 
         if sightings:
-            self.findingsRaised.emit(sightings)
+            self.findingsRaised.emit([as_record(s) for s in sightings])
         if unresolved:
             self.resolveRequested.emit(sorted(set(unresolved)))
         self._enforce_cap()

@@ -8,7 +8,7 @@ from PyQt6.QtCore import Qt
 
 from blackice.core.findings import (ACKED, ALERT, ALLOWABLE, DAY, OPEN, SEVERITY_RANK, SNOOZED, WARN,
                                     FindingsRegistry)
-from blackice.core.util import _stamp, csv_safe
+from blackice.util.fmt import _stamp, csv_safe
 from blackice.ui.contacts_tab import ContactSortProxy
 from blackice.ui.theme import AMBER, BG, HackerFont, PHOSPHOR, PHOSPHOR_DIM, RED, _hacker_button
 
@@ -197,6 +197,8 @@ class FindingsTab(QtWidgets.QWidget):
             if d.get(key):
                 value = str(d[key]).replace(">", " → ") if key == "lineage" else d[key]
                 bits.append(f"{title}: {value}")
+        if d.get("examples"):
+            bits.append("e.g. " + ", ".join(str(n) for n in d["examples"]))
         bits.append(f"seen {row['count']}× · first {_stamp(row['first_seen'])}"
                      f" · last {_stamp(row['last_seen'])}")
         return "\n".join(bits)
@@ -340,17 +342,24 @@ class FindingsTab(QtWidgets.QWidget):
         menu.addAction("Copy finding", lambda: clip and clip.setText(
             f"{row['subject']} — {row['label']} [{row['kind']}]"))
         if row["kind"] in ALLOWABLE:
-            menu.addSeparator()
-            allow = menu.addMenu("Allow — stop flagging")
-            allow.setFont(HackerFont.mono(10))
-            allow.setToolTip("Appends an allow rule to the watchlist and acknowledges this finding.")
+            # (text, rule kind, value) — the menu appears only when there is
+            # something an allow rule could name (an NXDOMAIN burst has none)
+            choices = []
             if ip:
-                allow.addAction(f"this address ({ip})",
-                                lambda: self._allow("allow cidr", self._host_cidr(ip), row["key"]))
+                choices.append((f"this address ({ip})", "allow cidr", self._host_cidr(ip)))
+            if row["kind"] == "dns" and row["subject"] != "resolver":
+                choices.append((f"this domain ({row['subject']})", "allow host", row["subject"]))
             process = str(row.get("process") or "")
             if process and " " not in process:
-                allow.addAction(f"this program ({process})",
-                                lambda: self._allow("allow process", process, row["key"]))
+                choices.append((f"this program ({process})", "allow process", process))
+            if choices:
+                menu.addSeparator()
+                allow = menu.addMenu("Allow — stop flagging")
+                allow.setFont(HackerFont.mono(10))
+                allow.setToolTip("Appends an allow rule to the watchlist and acknowledges this finding.")
+                for text, kind, value in choices:
+                    allow.addAction(text, lambda _=False, k=kind, v=value:
+                                    self._allow(k, v, row["key"]))
         return menu
 
     @staticmethod

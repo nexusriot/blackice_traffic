@@ -5,7 +5,8 @@ from typing import Dict, List, Tuple
 import psutil
 from PyQt6 import QtCore, QtGui, QtWidgets
 
-from blackice.core.util import human_bps, human_bytes, rollup_counts
+from blackice.core.rollup import rollup_counts
+from blackice.util.fmt import human_bps, human_bytes
 from blackice.ui.theme import BG, HackerFont, _hacker_button
 from blackice.ui.widgets import HistoryGraph, RollupPanel
 

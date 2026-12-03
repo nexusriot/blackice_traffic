@@ -6,9 +6,10 @@ from PyQt6 import QtCore, QtGui, QtWidgets
 from PyQt6.QtCore import Qt
 
 from blackice.core.detect import shell_under_service
-from blackice.core.proctree import UNATTRIBUTED_PID, build_process_tree
+from blackice.core.sensors.proctree import UNATTRIBUTED_PID, build_process_tree
 from blackice.core.rules import RuleSet
-from blackice.core.util import _stamp, port_service
+from blackice.util.fmt import _stamp
+from blackice.util.net import port_service
 from blackice.ui.theme import AMBER, BG, PHOSPHOR, PHOSPHOR_DIM, RED, HackerFont, _hacker_button
 
 

@@ -6,7 +6,8 @@ import psutil
 from PyQt6 import QtCore, QtGui, QtWidgets
 
 from blackice import APP_BUILD, APP_VERSION
-from blackice.core.util import human_bps, human_bytes, is_loopback_nic, is_virtual_nic
+from blackice.util.fmt import human_bps, human_bytes
+from blackice.util.net import is_loopback_nic, is_virtual_nic
 from blackice.ui.theme import BG, FX_LEVELS, HackerFont, _hacker_button, is_compact
 from blackice.ui.widgets import ConsoleLog, MatrixRain, Oscilloscope, ScanlinesOverlay, StateBar
 
@@ -106,7 +107,8 @@ class BlackIceDashboard(QtWidgets.QWidget):
         self.freeze_btn = _hacker_button("⏸ FREEZE", checkable=True)
         self.freeze_btn.setToolTip(
             "Hold the tables, graphs and map still so you can read them.\n"
-            "Scanning, recording and the event log carry on underneath.")
+            "Scanning, recording, the detectors, findings and the event log\n"
+            "carry on underneath.")
         self.freeze_btn.toggled.connect(self.freezeToggled.emit)
 
         self.scan_combo = QtWidgets.QComboBox()

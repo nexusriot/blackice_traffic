@@ -9,7 +9,7 @@ from typing import Dict, List, Optional, Tuple
 
 
 from blackice import APP_VERSION
-from blackice.core.detect import ProcessBaseline, normalize_executable
+from blackice.core.detect import ProcessBaseline, base_domain, normalize_executable
 
 
 def default_history_path() -> str:
@@ -83,10 +83,20 @@ class SessionStore:
         "CREATE INDEX IF NOT EXISTS findings_seen ON findings(last_seen)",
     )
 
-    SCHEMA = BASE_SCHEMA + HABITS_SCHEMA + BEHAVIOUR_SCHEMA + FINDINGS_SCHEMA
+    #: Version 6: which domains each program looks up (by registrable domain),
+    #: for the per-program DNS baseline. Recorded only when resolver names
+    #: are available (root), so a program's domain habits start from zero.
+    DOMAINS_SCHEMA = (
+        "CREATE TABLE IF NOT EXISTS process_domains ("
+        " process TEXT NOT NULL, domain TEXT NOT NULL, hits INTEGER NOT NULL DEFAULT 0,"
+        " first_seen REAL NOT NULL, last_seen REAL NOT NULL, PRIMARY KEY (process, domain))",
+        "CREATE INDEX IF NOT EXISTS process_domains_seen ON process_domains(last_seen)",
+    )
+
+    SCHEMA = BASE_SCHEMA + HABITS_SCHEMA + BEHAVIOUR_SCHEMA + FINDINGS_SCHEMA + DOMAINS_SCHEMA
 
     #: PRAGMA user_version this code writes; see _MIGRATIONS.
-    SCHEMA_VERSION = 5
+    SCHEMA_VERSION = 6
 
     RETENTION_DAYS = 30
 
@@ -225,6 +235,13 @@ class SessionStore:
         for stmt in cls.FINDINGS_SCHEMA:
             db.execute(stmt)
 
+    @classmethod
+    def _to_v6(cls, db: sqlite3.Connection):
+        """Per-program domains. Nothing to backfill: contacts keep the PTR
+        name, not the name that was looked up."""
+        for stmt in cls.DOMAINS_SCHEMA:
+            db.execute(stmt)
+
     FINDING_FIELDS = ("key", "kind", "severity", "subject", "label", "process", "first_seen",
                       "last_seen", "count", "state", "changed", "snooze_until")
 
@@ -315,13 +332,26 @@ class SessionStore:
                 if len(profiles) >= limit:
                     continue
                 profile = profiles[process] = {
-                    "asn": set(), "country": set(), "exe": set(), "hits": 0}
+                    "asn": set(), "country": set(), "exe": set(), "hits": 0,
+                    "domains": set(), "domain_hits": 0}
             profile["hits"] += int(hits or 0)
             for field, value in (("asn", ProcessBaseline.asn_number(asn)),
                                  ("country", str(country or "").upper()),
                                  ("exe", str(executable or ""))):
                 if value and len(profile[field]) < cap:
                     profile[field].add(value)
+        try:
+            rows = self._db.execute(
+                "SELECT process, domain, hits FROM process_domains ORDER BY process").fetchall()
+        except sqlite3.Error:
+            rows = []
+        for process, domain, hits in rows:
+            profile = profiles.get(process)
+            if profile is None:
+                continue  # no contacts recorded: nothing to judge it by anyway
+            profile["domain_hits"] += int(hits or 0)
+            if len(profile["domains"]) < ProcessBaseline.MAX_DOMAINS:
+                profile["domains"].add(domain)
         return profiles
 
     def sessions_summary(self) -> dict:
@@ -395,6 +425,14 @@ class SessionStore:
                         (process, normalize_executable(p.get("executable", "")),
                          ProcessBaseline.asn_number(p.get("asn", "")),
                          str(p.get("country", "") or "").upper(), ts, ts))
+                domain = base_domain(p.get("domain", ""))
+                # Once per socket lifetime: a scan re-sees every open socket,
+                # and one long connection is one lookup, not one per scan.
+                if process and domain and p.get("lifecycle", "opened") not in ("ongoing", "closed"):
+                    self._db.execute(
+                        "INSERT INTO process_domains(process, domain, hits, first_seen, last_seen)"
+                        " VALUES (?,?,1,?,?) ON CONFLICT(process, domain) DO UPDATE SET"
+                        " hits=hits+1, last_seen=excluded.last_seen", (process, domain, ts, ts))
                 parent = str(p.get("parent", "") or "")
                 instance = (p.get("pid"), p.get("process_started"), process)
                 if process and parent and p.get("pid") and instance not in self._parent_seen:
@@ -604,6 +642,7 @@ class SessionStore:
             self._db.execute("DELETE FROM connection_history WHERE last_seen < ?", (cutoff,))
             self._db.execute("DELETE FROM process_habits WHERE last_seen < ?", (cutoff,))
             self._db.execute("DELETE FROM process_parents WHERE last_seen < ?", (cutoff,))
+            self._db.execute("DELETE FROM process_domains WHERE last_seen < ?", (cutoff,))
             self._db.execute("DELETE FROM process_bytes WHERE hour < ?", (cutoff,))
             self._db.execute("DELETE FROM samples WHERE ts < ?", (cutoff,))
             self._db.execute("DELETE FROM findings WHERE last_seen < ?", (cutoff,))
@@ -620,6 +659,7 @@ class SessionStore:
             self._db.execute("DELETE FROM connection_history")
             self._db.execute("DELETE FROM process_habits")
             self._db.execute("DELETE FROM process_parents")
+            self._db.execute("DELETE FROM process_domains")
             self._db.execute("DELETE FROM process_bytes")
             self._db.execute("DELETE FROM samples")
             self._db.execute("DELETE FROM findings")
@@ -661,6 +701,7 @@ SessionStore._MIGRATIONS = {
     3: SessionStore._to_v3,
     4: SessionStore._to_v4,
     5: SessionStore._to_v5,
+    6: SessionStore._to_v6,
 }
 
 

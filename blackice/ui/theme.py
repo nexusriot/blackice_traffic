@@ -3,7 +3,7 @@
 from PyQt6 import QtGui, QtWidgets
 from PyQt6.QtCore import Qt
 
-from blackice.core.util import resource_path
+from blackice.util.runtime import resource_path
 
 
 PHOSPHOR = QtGui.QColor("#00ff66")

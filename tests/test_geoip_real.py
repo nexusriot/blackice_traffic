@@ -22,7 +22,7 @@ sys.path.insert(0, HERE)
 
 from PyQt6 import QtWidgets  # noqa: E402
 
-from blackice.core import geo  # noqa: E402
+from blackice.core.sensors import geo  # noqa: E402
 from mmdb_writer import MMDBWriter, asn_record, city_record, write_fixture  # noqa: E402
 
 _app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([sys.argv[0]])
@@ -106,7 +106,7 @@ class TestLookups(GeoCase):
 @requires_geoip2
 class TestThroughTheScanner(GeoCase):
     def scan(self, *ips):
-        from blackice.core.scanner import SocketScanner
+        from blackice.core.sensors.scanner import SocketScanner
         scanner = SocketScanner()
         with mock.patch("psutil.net_connections", return_value=[conn(ip) for ip in ips]):
             points, _l, _s = scanner.scan()
@@ -144,7 +144,7 @@ class TestThroughTheScanner(GeoCase):
             ["--json", "--watch", "--duration", "0.01", "--interval", "0", "--watchlist", wl])
         out, err = io.StringIO(), io.StringIO()
         with mock.patch("psutil.net_connections", return_value=[conn("77.88.8.8")]), \
-             mock.patch("blackice.core.proctraffic.ProcTrafficSampler.available", return_value=False), \
+             mock.patch("blackice.core.sensors.proctraffic.ProcTrafficSampler.available", return_value=False), \
              mock.patch("sys.stdout", new=out), mock.patch("sys.stderr", new=err):
             rc = run_headless(args)
         self.assertEqual(rc, EXIT_WATCHLIST)
@@ -157,7 +157,7 @@ class TestThroughTheScanner(GeoCase):
 @requires_geoip2
 class TestThroughTheUi(GeoCase):
     def points(self):
-        from blackice.core.scanner import SocketScanner
+        from blackice.core.sensors.scanner import SocketScanner
         with mock.patch("psutil.net_connections",
                         return_value=[conn("8.8.4.4"), conn("77.88.8.8"), conn("1.1.1.1")]):
             pts, _l, _s = SocketScanner().scan()

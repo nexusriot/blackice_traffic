@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 from typing import List
 
 
-from blackice.core.util import EXPOSURE_UNKNOWN
+from blackice.core.listeners import EXPOSURE_UNKNOWN
 
 
 @dataclass

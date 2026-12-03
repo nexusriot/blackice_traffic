@@ -7,14 +7,17 @@ import time
 from typing import List, Optional, Tuple
 
 
-from blackice.core import geo
+from blackice.core.sensors import geo
 from blackice import APP_NAME, APP_VERSION
 from blackice.core.detect import EXE_FLAG_DELETED, EXE_FLAG_MEMFD, executable_flags, read_exe_link
-from blackice.core.geo import WorldOutline, init_asn, init_geoip
+from blackice.core.sensors.geo import WorldOutline, init_asn, init_geoip
 from blackice.core.rules import RuleSet, WATCHLIST_TEMPLATE
-from blackice.core.scanner import SocketScanner
+from blackice.core.sensors.scanner import SocketScanner
 from blackice.core.store import SessionStore
-from blackice.core.util import EXPOSURE_LOCAL, EXPOSURE_WORLD, build_snapshot, exposure_class, human_bps, human_bytes, is_loopback_ip, is_virtual_nic, normalize_ip
+from blackice.core.bandwidth import build_snapshot
+from blackice.core.listeners import EXPOSURE_LOCAL, EXPOSURE_WORLD, exposure_class
+from blackice.util.fmt import human_bps, human_bytes
+from blackice.util.net import is_loopback_ip, is_virtual_nic, normalize_ip
 
 
 def run_selftest() -> int:

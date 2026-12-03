@@ -5,9 +5,11 @@ import time
 from typing import Dict, List, Optional
 
 
-from blackice.core.detect import shell_under_service
+from blackice.core.detect import BeaconDetector, shell_under_service
+from blackice.core.findings import finding_key_label
 from blackice.core.rules import RuleSet
-from blackice.core.util import csv_safe, port_service
+from blackice.util.fmt import csv_safe
+from blackice.util.net import port_service
 
 
 CONTACT_FIELDS = ["first_seen", "last_seen", "proto", "state", "ip", "host",
@@ -60,14 +62,34 @@ class ContactAggregator:
             # `alerts` is what deserves attention; `flags` is the export column,
             # which also says which allow rule silenced a row, so a reader can
             # tell "nothing matched" from "matched, and that is fine".
-            for label in shell_under_service(p.get("lineage")):
-                if label not in row["observations"]:
-                    row["observations"].append(label)
+            # A point the detection engine judged carries its verdicts
+            # (baselines, parentage, uploads; allow rules already applied);
+            # an unjudged one still gets the shape check that needs no history.
+            labels = (p["anomaly"] if "anomaly" in p
+                      else shell_under_service(p.get("lineage")))
+            for label in labels or []:
+                self._observe(row, label)
+            if p.get("beacon"):
+                row["beacon"] = BeaconDetector.describe(p["beacon"])
+            if p.get("new"):
+                row["new"] = True
             row["alerts"] = (self.rules.match(row)
                              + [f"✗{f}" for f in row["exe_flags"]]
-                             + [f"⚠{o}" for o in row["observations"]])
-            row["flags"] = " ".join(row["alerts"]
+                             + [f"⚠{o}" for o in row["observations"]]
+                             + ([f"◷{row['beacon']}"] if row.get("beacon") else []))
+            row["flags"] = " ".join((["NEW"] if row.get("new") else []) + row["alerts"]
                                     + [f"✓{a}" for a in self.rules.allowed(row)])
+
+    @staticmethod
+    def _observe(row: dict, label: str):
+        """Add an observation, replacing an earlier wording of the same one
+        (an upload's size grows; it is still one observation)."""
+        key = finding_key_label(label)
+        for i, old in enumerate(row["observations"]):
+            if finding_key_label(old) == key:
+                row["observations"][i] = label
+                return
+        row["observations"].append(label)
 
     def rows(self) -> List[dict]:
         return sorted(self._rows.values(), key=lambda r: (-r["hits"], r["ip"]))

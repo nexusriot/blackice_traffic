@@ -162,6 +162,39 @@ class TestRegistry(unittest.TestCase):
         self.assertEqual(items[0]["detail"]["lineage"], "systemd>nginx>sh>curl")
 
 
+class TestMergeDoesNotDoubleCount(unittest.TestCase):
+    """History toggled off and on again re-reads findings this session wrote:
+    the stored count is a copy of ours, not more sightings."""
+
+    def test_a_reattached_store_is_not_added_twice(self):
+        reg = FindingsRegistry()
+        reg.record("watchlist", "s", "RANGE", ts=100)
+        reg.record("watchlist", "s", "RANGE", ts=110)
+        stored = reg.take_dirty()               # written to the store
+        reg.record("watchlist", "s", "RANGE", ts=120)  # seen while history was off
+        reg.merge(stored)                       # history back on
+        self.assertEqual(reg.rows()[0]["count"], 3)
+
+    def test_earlier_sessions_still_add_up(self):
+        earlier = FindingsRegistry()
+        earlier.record("watchlist", "s", "RANGE", ts=50)
+        stored = earlier.take_dirty()
+        reg = FindingsRegistry()
+        reg.record("watchlist", "s", "RANGE", ts=100)
+        reg.merge(stored)
+        self.assertEqual(reg.rows()[0]["count"], 2)
+        self.assertEqual(reg.rows()[0]["first_seen"], 50)
+
+    def test_clear_forgets_what_was_written(self):
+        reg = FindingsRegistry()
+        reg.record("watchlist", "s", "RANGE", ts=100)
+        stored = reg.take_dirty()
+        reg.clear()
+        reg.record("watchlist", "s", "RANGE", ts=200)
+        reg.merge(stored)
+        self.assertEqual(reg.rows()[0]["count"], 2)
+
+
 class TestFindingsStore(unittest.TestCase):
 
     def setUp(self):
@@ -206,12 +239,20 @@ class TestFindingsStore(unittest.TestCase):
         db.close()
         store = SessionStore(path)
         self.assertTrue(store.open(), store.error)
-        self.assertEqual(SessionStore.schema_version(store._db), 5)
+        self.assertEqual(SessionStore.schema_version(store._db), SessionStore.SCHEMA_VERSION)
         self.assertEqual(store.load_findings(), [])
         store.close()
 
     def test_the_writer_accepts_findings(self):
         self.assertIn("record_findings", bit.StoreWriter.WRITES)
+
+    def test_the_engine_sink_queues_writes_and_refuses_anything_else(self):
+        writer = bit.StoreWriter(self.store)  # not started: writes happen at once
+        sink = bit.WriterSink(writer)
+        sink.record_findings([dict(FindingsRegistry().record("watchlist", "s", "RANGE")[0])])
+        self.assertEqual(len(self.store.load_findings()), 1)
+        with self.assertRaises(AttributeError):
+            sink.clear  # FORGET ALL is not a write the engine may queue
 
 
 class TestContactsRaiseFindings(unittest.TestCase):
@@ -324,6 +365,23 @@ class TestFindingsTab(unittest.TestCase):
         self.assertEqual(seen, [("allow cidr", "203.0.113.9/32")])
         self.assertEqual(self.watch["state"], ACKED)
 
+    def test_dns_findings_offer_the_domain_and_a_burst_offers_nothing(self):
+        tunnel, _ = self.reg.record("dns", "t.example",
+                                    "DNS TUNNEL-LIKE 20 high-entropy names under t.example in 10m",
+                                    detail={"examples": ["a.t.example"]})
+        burst, _ = self.reg.record("dns", "resolver", "DNS NXDOMAIN BURST 25 unknown domains in 5m")
+        seen = []
+        self.tab.watchlistAppendRequested.connect(lambda k, v, l: seen.append((k, v)))
+        allow = next(a.menu() for a in self.tab.build_menu(tunnel).actions()
+                     if a.text().startswith("Allow"))
+        self.assertEqual([a.text() for a in allow.actions()], ["this domain (t.example)"])
+        allow.actions()[0].trigger()
+        self.assertEqual(seen, [("allow host", "t.example")])
+        self.assertEqual(tunnel["state"], ACKED)
+        labels = [a.text() for a in self.tab.build_menu(burst).actions()]
+        self.assertNotIn("Allow — stop flagging", labels)  # no empty submenu
+        self.assertIn("e.g. a.t.example", FindingsTab.describe(tunnel))
+
     def test_export_lists_every_finding(self):
         self.tab.acknowledge([self.watch["key"]])
         path = os.path.join(tempfile.mkdtemp(prefix="blackice-fx-"), "f.csv")
@@ -373,15 +431,46 @@ class TestMainWindowFindings(unittest.TestCase):
         w.find_tab.acknowledge([r["key"] for r in w.findings.rows()])
         self.assertEqual(self._tab_text(w), "FINDINGS")
 
-    def test_findings_are_kept_while_frozen(self):
+    def test_findings_are_raised_while_frozen(self):
         w = self._window()
         w._on_freeze(True)
         w.conns.set_rules(RuleSet.parse("cidr 203.0.113.0/24 RANGE"))
         w._on_points([_contact()])
-        self.assertEqual(len(w.findings), 0)  # frozen table does not judge…
+        # The engine judges every scan; only the table holds still…
+        self.assertEqual(len(w.findings), 1)
+        self.assertEqual(w.conns.model.rowCount(), 0)
+        self.assertEqual(self._tab_text(w), "FINDINGS · 1")
         w._on_freeze(False)
         w._on_points([_contact()])
-        self.assertEqual(len(w.findings), 1)  # …and the first live look does
+        # …and catches up on the first scan after it, counting both sightings.
+        self.assertEqual(w.conns.model.rowCount(), 1)
+        self.assertEqual(w.findings.rows()[0]["count"], 2)
+
+    def test_toggling_history_twice_does_not_double_counts(self):
+        w = self._window()
+        w.dash.history_btn.setChecked(True)
+        self._hit(w)
+        w.conns.add_points([_contact()])
+        w.dash.history_btn.setChecked(False)
+        w.dash.history_btn.setChecked(True)
+        self.assertEqual(w.findings.rows()[0]["count"], 2)
+        w.dash.history_btn.setChecked(False)
+
+    def test_forget_all_also_forgets_what_history_taught(self):
+        w = self._window()
+        w.dash.history_btn.setChecked(True)
+        w.conns.add_points([_contact(ip="8.8.8.8")])
+        w.writer.drain()
+        w.dash.history_btn.setChecked(False)
+        w.dash.history_btn.setChecked(True)   # 8.8.8.8 is now in the baseline
+        w.conns.add_points([_contact(ip="8.8.8.8")])
+        self.assertFalse(w.conns.points()[0]["new"])
+        with mock.patch.object(QtWidgets.QMessageBox, "question",
+                               return_value=QtWidgets.QMessageBox.StandardButton.Yes):
+            w.history._confirm_forget()
+        self.assertTrue(w.conns.points()[0]["new"])  # re-judged against an empty past
+        self.assertEqual(w.engine.baseline, set())
+        w.dash.history_btn.setChecked(False)
 
     def test_tray_pip_follows_open_findings(self):
         w = self._window()

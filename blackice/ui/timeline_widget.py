@@ -7,7 +7,8 @@ from PyQt6.QtCore import Qt
 
 from blackice.core.rules import RuleSet
 from blackice.core.timeline import nice_ticks
-from blackice.core.util import _stamp, human_bps, human_duration, is_privateish, port_service
+from blackice.util.fmt import _stamp, human_bps, human_duration
+from blackice.util.net import is_privateish, port_service
 from blackice.ui.theme import AMBER, BG, GRID, PHOSPHOR, PHOSPHOR_DIM, RED, HackerFont
 
 

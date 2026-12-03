@@ -7,10 +7,10 @@ from typing import List, Optional
 import psutil
 from PyQt6 import QtCore
 
-from blackice.core.proctraffic import ProcTrafficSampler
-from blackice.core.rdns import RDnsCache, forward_confirmed, reverse_lookup
-from blackice.core.scanner import SocketScanner
-from blackice.core.util import build_snapshot
+from blackice.core.sensors.proctraffic import ProcTrafficSampler
+from blackice.core.sensors.rdns import RDnsCache, forward_confirmed, reverse_lookup
+from blackice.core.sensors.scanner import SocketScanner
+from blackice.core.bandwidth import build_snapshot
 
 
 class RDnsResolver(QtCore.QThread):
@@ -283,9 +283,23 @@ class StoreWriter(QtCore.QThread):
             self._queue.put(None)
 
 
+class WriterSink:
+    """The store's write methods, queued onto a StoreWriter: what the
+    DetectionEngine writes history through in the window, so a slow disk
+    never stalls the UI thread."""
+
+    def __init__(self, writer: StoreWriter):
+        self._writer = writer
+
+    def __getattr__(self, method: str):
+        if method not in StoreWriter.WRITES:
+            raise AttributeError(method)
+        return lambda *args: self._writer.submit(method, *args)
+
+
 class ThreadBridge(QtCore.QObject):
-    """Carries callbacks from plain Python threads (core/dnswatch,
-    core/sockevents) onto the GUI thread as queued signals."""
+    """Carries callbacks from plain Python threads (core/sensors/dnswatch,
+    core/sensors/sockevents) onto the GUI thread as queued signals."""
 
     pair = QtCore.pyqtSignal(str, str)
     text = QtCore.pyqtSignal(str)

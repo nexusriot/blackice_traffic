@@ -7,12 +7,13 @@ from typing import Dict, List, Optional, Tuple
 import psutil
 
 from blackice.core.detect import LINEAGE_DEPTH, LINEAGE_SEP, executable_flags, read_exe_link
-from blackice.core.geo import GeoCache
-from blackice.core.lifecycle import ConnectionLifecycleTracker
+from blackice.core.sensors.geo import GeoCache
+from blackice.core.sensors.lifecycle import ConnectionLifecycleTracker
 from blackice.core.model import ConnPoint, ListenPoint
-from blackice.core.proctraffic import ProcTrafficSampler, is_elevated
-from blackice.core.rdns import RDnsCache
-from blackice.core.util import exposure_class, is_loopback_ip, is_privateish, listener_risk, normalize_ip
+from blackice.core.sensors.proctraffic import ProcTrafficSampler, is_elevated
+from blackice.core.sensors.rdns import RDnsCache
+from blackice.core.listeners import exposure_class, listener_risk
+from blackice.util.net import is_loopback_ip, is_privateish, normalize_ip
 
 
 class SocketScanner:

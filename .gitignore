@@ -18,8 +18,9 @@ htmlcov/
 .DS_Store
 
 # Local builds: PyInstaller work and output (build/, dist/, the spec that
-# build_linux_bin.sh and build_win.cmd generate), the binary `make bin` copies
-# to the root, and the .deb staging tree build_deb.sh writes under build/
+# build_linux_bin.sh and build_win.cmd generate) and the binary `make bin`
+# copies to the root. build_deb.sh stages and writes the .deb under build/;
+# the root-level pattern catches one copied out by hand (`make clean` agrees)
 build/
 dist/
 *.spec

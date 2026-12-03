@@ -20,8 +20,9 @@ import threading
 import time
 from typing import Deque, Iterable, List, Optional
 
-from blackice.core.proctraffic import split_endpoint
-from blackice.core.util import line_buffered, is_loopback_ip, normalize_ip
+from blackice.core.sensors.proctraffic import split_endpoint
+from blackice.util.net import is_loopback_ip, normalize_ip
+from blackice.util.runtime import line_buffered
 
 COMMAND = ("ss", "-E", "-a", "-n", "-H", "-t", "-u")
 UNSPECIFIED = {"", "*", "0.0.0.0", "::"}

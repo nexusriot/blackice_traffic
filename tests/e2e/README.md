@@ -64,8 +64,13 @@ them back out of `/proc` and `ss`.
 
 ## What it does not cover, and why
 
-- **Domain names** — there is no systemd-resolved in the container; the monitor
-  parser is unit-tested against fixtures of its JSON.
+- **Domain names and DNS signals** — there is no systemd-resolved in the
+  container; the monitor parser is unit-tested against fixtures of its JSON,
+  and tunnel-like names, NXDOMAIN bursts and the per-program domain baseline
+  are unit-tested over synthetic queries (`tests/test_dns_signals.py`).
+- **Headless `--history`** — the history database itself is exercised here
+  through the window's restart and `SIGKILL` tests; the headless wiring is
+  unit-tested (`tests/test_engine.py`).
 
 - **Beacon detection** — needs 7 sightings ≥45s apart, so a faithful test would
   run for six minutes. It stays a unit test over synthetic timestamps.

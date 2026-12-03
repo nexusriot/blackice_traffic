@@ -32,7 +32,8 @@ from PyQt6 import QtCore, QtWidgets
 from PyQt6.QtCore import Qt
 
 import blackice_traffic as bit
-from blackice.core import geo as bgeo, util as butil
+from blackice.core.sensors import geo as bgeo
+from blackice.util import net as butil
 from blackice.cli import headless as bheadless, main as bmain, selftest as bselftest
 
 _app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([sys.argv[0]])

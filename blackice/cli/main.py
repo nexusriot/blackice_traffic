@@ -7,8 +7,9 @@ from typing import List, Optional
 from blackice import APP_BUILD, APP_NAME, APP_VERSION
 from blackice.cli.headless import EXIT_EXPOSURE, EXIT_WATCHLIST, run_headless
 from blackice.cli.selftest import run_selftest
-from blackice.core.geo import init_asn, init_geoip
+from blackice.core.sensors.geo import init_asn, init_geoip
 from blackice.core.rules import default_watchlist_path
+from blackice.core.store import default_history_path
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -34,23 +35,36 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         "port. With no positive --duration, runs until interrupted")
     p.add_argument("--notify", action="store_true",
                    help="send a desktop notification (notify-send) for anything "
-                        "--watch flags")
+                        "--watch flags, and for detector findings at warning level")
     p.add_argument("--resolve", action="store_true",
                    help="reverse-DNS every contact (slower)")
     p.add_argument("--watchlist", metavar="PATH",
                    help=f"watchlist rules file (default: {default_watchlist_path()})")
+    p.add_argument("--history", action="store_true",
+                   help="record to the history database and judge against it: NEW "
+                        "addresses, per-program habits (networks, countries, binaries, "
+                        "domains), new parents, uploads; "
+                        "findings are kept with their review state (headless modes)")
+    p.add_argument("--history-db", metavar="PATH",
+                   help=f"history database to use (implies --history; default: "
+                        f"{default_history_path()})")
     p.add_argument("--selftest", action="store_true",
                    help="run internal checks and exit")
     return p
 
 
 def main(argv: Optional[List[str]] = None):
-    args = build_arg_parser().parse_args(argv if argv is not None else sys.argv[1:])
+    parser = build_arg_parser()
+    args = parser.parse_args(argv if argv is not None else sys.argv[1:])
+    headless = args.headless or args.json or args.watch
+    if (args.history or args.history_db) and not headless and not args.selftest:
+        parser.error("--history applies to --headless, --json and --watch; "
+                     "the window has its own HISTORY toggle")
 
     if args.selftest:
         sys.exit(run_selftest())
 
-    if args.headless or args.json or args.watch:
+    if headless:
         init_geoip()
         init_asn()
         sys.exit(run_headless(args))

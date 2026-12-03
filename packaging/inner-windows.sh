@@ -27,7 +27,7 @@ wine python -m PyInstaller --noconfirm --clean --windowed --onedir --noupx \
 
 app="$work/dist/blackice_traffic"
 cp LICENSE "$app/LICENSE.txt"
-# Looked up next to the executable at runtime (blackice.core.geo).
+# Looked up next to the executable at runtime (blackice.core.sensors.geo).
 for db in GeoLite2-City.mmdb GeoLite2-ASN.mmdb; do
   if [ -f "$db" ]; then
     cp "$db" "$app/"

@@ -10,7 +10,8 @@ import urllib.request
 from typing import List, Optional, Tuple
 
 
-from blackice.core.util import is_privateish, normalize_ip, resource_path
+from blackice.util.net import is_privateish, normalize_ip
+from blackice.util.runtime import resource_path
 
 
 try:
@@ -96,8 +97,8 @@ def resolve_my_location() -> Tuple[Optional[float], Optional[float], str]:
     return lat, lon, label
 
 
-#: the source checkout (or PyInstaller bundle) root: blackice/core/geo.py -> ../..
-_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+#: the source checkout (or PyInstaller bundle) root: blackice/core/sensors/geo.py -> ../../..
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 
 def close_databases():

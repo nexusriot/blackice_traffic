@@ -25,7 +25,7 @@ from PyQt6 import QtCore, QtWidgets
 from PyQt6.QtCore import Qt
 
 import blackice_traffic as bit
-from blackice.core import geo as bgeo
+from blackice.core.sensors import geo as bgeo
 from blackice.ui import map_tab as bmap
 
 _app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([sys.argv[0]])

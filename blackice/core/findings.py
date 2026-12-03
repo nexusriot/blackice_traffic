@@ -41,10 +41,11 @@ KINDS = {
     "beacon": INFO,
     "upload": INFO,
     "health": INFO,
+    "dns": INFO,
 }
 
 #: kinds an allow rule can silence — the same line RuleSet.suppressible draws
-ALLOWABLE = ("watchlist", "behaviour", "beacon", "upload")
+ALLOWABLE = ("watchlist", "behaviour", "beacon", "upload", "dns")
 
 DAY = 86400.0
 
@@ -54,6 +55,8 @@ _KEY_PATTERNS = (
     (re.compile(r"^(UPLOAD TO NEW DESTINATION)\b"), r"\1"),
     (re.compile(r"^UPLOAD .* FROM (\S+)"), r"UPLOAD/h \1"),
     (re.compile(r"^\d+ sockets in (\S+) and climbing"), r"\1 climbing"),
+    (re.compile(r"^(DNS TUNNEL-LIKE) \d+ .* under (\S+)"), r"\1 \2"),
+    (re.compile(r"^(DNS NXDOMAIN BURST)\b"), r"\1"),
 )
 
 
@@ -82,12 +85,16 @@ def classify(label: str) -> str:
         return "beacon"
     if "climbing" in text:
         return "health"
+    if text.startswith("DNS "):
+        return "dns"
     return "behaviour"
 
 
 def severity_of(kind: str, label: str = "") -> str:
     if kind == "parentage" and str(label).startswith("NEW PARENT"):
         return INFO  # a new parent is learned habit, not a shape
+    if kind == "dns" and str(label).startswith("DNS TUNNEL"):
+        return WARN  # data encoded into names is a shape, not a measurement
     return KINDS.get(kind, INFO)
 
 
@@ -104,6 +111,9 @@ class FindingsRegistry:
         self._rows: Dict[str, dict] = {}
         #: keys changed since the last take_dirty() — what the store must write
         self._dirty: set = set()
+        #: keys written to the store this session: the database's count for
+        #: these already includes this session's sightings
+        self._persisted: set = set()
 
     def __len__(self) -> int:
         return len(self._rows)
@@ -216,6 +226,7 @@ class FindingsRegistry:
         """Rows changed since the last call (copies), for the store writer."""
         rows = [dict(self._rows[k], detail=dict(self._rows[k]["detail"]))
                 for k in self._dirty if k in self._rows]
+        self._persisted.update(r["key"] for r in rows)
         self._dirty.clear()
         return rows
 
@@ -236,7 +247,12 @@ class FindingsRegistry:
             if row is None:
                 self._rows[key] = dict(old, detail=dict(old.get("detail") or {}))
                 continue
-            row["count"] += int(old.get("count") or 0)
+            if key in self._persisted:
+                # Written earlier this session (history toggled off and on):
+                # the stored count is a copy of ours, not more sightings.
+                row["count"] = max(row["count"], int(old.get("count") or 0))
+            else:
+                row["count"] += int(old.get("count") or 0)
             row["first_seen"] = min(row["first_seen"], float(old.get("first_seen") or row["first_seen"]))
             row["last_seen"] = max(row["last_seen"], float(old.get("last_seen") or 0.0))
             if float(old.get("changed") or 0.0) > row["changed"]:
@@ -247,6 +263,17 @@ class FindingsRegistry:
     def clear(self):
         self._rows.clear()
         self._dirty.clear()
+        self._persisted.clear()
+
+
+#: the keys FindingsRegistry.record() takes; anything else on a sighting
+#: (severity, fresh, announce) is the engine's annotation
+RECORD_FIELDS = ("kind", "subject", "label", "process", "detail", "ts")
+
+
+def as_record(sighting: dict) -> dict:
+    """A sighting reduced to record() arguments."""
+    return {k: sighting[k] for k in RECORD_FIELDS if k in sighting}
 
 
 def contact_findings(point: dict, labels: Iterable[str], kind: Optional[str] = None,

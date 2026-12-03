@@ -8,16 +8,17 @@ import psutil
 from PyQt6 import QtCore, QtGui, QtWidgets
 from PyQt6.QtCore import Qt
 
-from blackice.core import geo
+from blackice.core.sensors import geo
 from blackice import APP_BUILD, APP_NAME, APP_VERSION
-from blackice.core.detect import ParentageBaseline, ProcessBaseline, SocketHealthMonitor, UploadMonitor
-from blackice.core.proctraffic import attribution_summary
+from blackice.core.engine import DetectionEngine
+from blackice.core.sensors.proctraffic import attribution_summary
 from blackice.core.rules import RuleSet, WATCHLIST_TEMPLATE, default_watchlist_path
-from blackice.core.dnswatch import DnsMonitor, DomainCache
-from blackice.core.findings import FindingsRegistry
-from blackice.core.sockevents import SocketEventMonitor
+from blackice.core.sensors.dnswatch import DnsMonitor, DomainCache
+from blackice.core.sensors.sockevents import SocketEventMonitor
 from blackice.core.store import SessionStore
-from blackice.core.util import EXPOSURE_WORLD, is_notable_listener, is_virtual_nic, resource_path
+from blackice.core.listeners import EXPOSURE_WORLD, is_notable_listener
+from blackice.util.net import is_virtual_nic
+from blackice.util.runtime import resource_path
 from blackice.ui.config import AppConfig
 from blackice.ui.contacts_tab import ConnectionsTab, WatchlistDialog
 from blackice.ui.dashboard import BlackIceDashboard
@@ -29,7 +30,8 @@ from blackice.ui.map_tab import HAVE_WEBENGINE, MapTab, QtWebEngineWidgets
 from blackice.ui.stats_tab import StatsTab
 from blackice.ui.theme import HackerFont, fit_to_screen, is_compact, tray_icon
 from blackice.ui.widgets import MonitoringHealthIndicator
-from blackice.ui.workers import ConnScanner, RDnsResolver, StoreWriter, ThreadBridge, TrafficPoller
+from blackice.ui.workers import (ConnScanner, RDnsResolver, StoreWriter, ThreadBridge,
+                                 TrafficPoller, WriterSink)
 
 
 class MainWindow(QtWidgets.QMainWindow):
@@ -67,13 +69,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setCentralWidget(self.tabs)
 
         self.dash = BlackIceDashboard()
-        self.conns = ConnectionsTab()
+        #: rules, baselines, detectors and findings — the same engine the
+        #: headless modes use; the tabs show what it decided
+        self.engine = DetectionEngine()
+        self.conns = ConnectionsTab(self.engine)
         self.listen = ListenersTab()
         self.map = MapTab()
         self.map.set_store(self.store)
         self.stats = StatsTab()
         self.history = HistoryTab(self.store)
-        self.findings = FindingsRegistry()
+        self.findings = self.engine.findings
         self.find_tab = FindingsTab(self.findings)
         self.procs = ProcessTreeTab()
 
@@ -143,7 +148,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.writer = StoreWriter(self.store, self)
         self.writer.failed.connect(lambda msg: self.dash.set_event(f"[!] history write failed: {msg}"))
         self.writer.start()
-        self._peer_bytes_seen: Dict[str, Tuple[int, int]] = {}
+        self.sink = WriterSink(self.writer)
         self.scanner = ConnScanner(interval=3.0, rdns=self.rdns.cache)
         self.scanner.points.connect(self._on_points)
         self.scanner.listeners.connect(self._on_listeners)
@@ -159,10 +164,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.scanner.event.connect(self.dash.set_event)
         self.scanner.procIo.connect(self.stats.set_proc_io)
         self.scanner.procIo.connect(self._on_proc_io)
-        self._proc_bytes_seen: Dict[str, Tuple[int, int]] = {}
-        self.uploads = UploadMonitor()
+        # The CONTACTS tab shows the byte counts and passes them on to the
+        # engine, which judges uploads from them and records the increments.
         self.scanner.peerIo.connect(self.conns.set_peer_io)
-        self.scanner.peerIo.connect(self._on_peer_io)
         # Names programs actually looked up (systemd-resolved; root only) and
         # sockets that lived between two scans (kernel close events).
         self.domains = DomainCache()
@@ -194,7 +198,6 @@ class MainWindow(QtWidgets.QMainWindow):
                 " — top talkers fall back to endpoint counts")
         self.dash.set_status("HISTORY", "ON" if self.store.enabled else "OFF")
 
-        self.health = SocketHealthMonitor()
         self._frozen = False
         self.tray: Optional[QtWidgets.QSystemTrayIcon] = None
         self._quitting = False
@@ -378,7 +381,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.procs.set_frozen(self._frozen)
         self.dash.set_status("VIEW", "FROZEN" if on else "LIVE")
         self.dash.set_event(
-            "[*] view FROZEN — scanning and recording continue" if on
+            "[*] view FROZEN — scanning, recording and findings continue" if on
             else "[*] view live again")
 
     def _on_scan_interval(self, secs: float):
@@ -408,18 +411,9 @@ class MainWindow(QtWidgets.QMainWindow):
         a saved tab still restores when the count has changed."""
         return self.tabs.tabText(index).split(" · ", 1)[0]
 
-    def _record_finding(self, kind: str, subject: str, label: str, process: str = "",
-                        detail: Optional[dict] = None):
-        self._on_findings([{"kind": kind, "subject": subject, "label": label,
-                            "process": process, "detail": detail or {}}])
-
     def _on_findings(self, items: list):
-        """Findings from the contact table arrive when it judges a contact.
-        While the view is frozen the table judges nothing, so those findings
-        land on the first sighting after the freeze; findings raised here
-        (exposure, uploads, socket health) are recorded during a freeze too."""
-        for item in items or ():
-            self.findings.record(**item)
+        """The engine has already recorded these (the contact table judges
+        through it, frozen view or not); the tab badge and tray catch up."""
         if items:
             self._findings_changed()
 
@@ -437,16 +431,15 @@ class MainWindow(QtWidgets.QMainWindow):
     def _flush_findings(self):
         """Changed findings to the database, batched (the 5 s tick, review
         actions, toggling history off and closing)."""
-        if not self.store.enabled:
-            return
-        rows = self.findings.take_dirty()
-        if rows:
-            self.writer.submit("record_findings", rows)
+        self.engine.flush(touch=False)
 
     def _on_history_forgotten(self):
         """FORGET ALL deletes findings from disk; the in-memory copy goes
         too, or the next flush would write them straight back."""
-        self.findings.clear()
+        self.engine.forget_findings()
+        # Nothing may be judged against the past that was just deleted.
+        self.engine.reload_history()
+        self.conns.rejudge_all()
         self._findings_changed()
         self.dash.set_event("[*] findings forgotten with the rest of history")
 
@@ -471,9 +464,10 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_states(self, counts: Dict[str, int]):
         # Fed even while frozen: "climbing" is measured across samples, and a
         # hole in the series would hide exactly the trend it looks for.
-        for message in self.health.feed(counts):
-            self.dash.set_event(f"[!] {message}")
-            self._record_finding("health", "socket table", message)
+        found = self.engine.feed_states(counts)
+        for finding in found:
+            self.dash.set_event(f"[!] {finding['label']}")
+        self._on_findings(found)
         if not self._frozen:
             self.dash.set_states(counts)
 
@@ -505,13 +499,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if sensitive:
             self._on_alert(ListenersTab.describe(sensitive[0]),
                            "SENSITIVE PORT NOW REACHABLE FROM ANY INTERFACE")
-        for listener in sensitive:
-            self._record_finding(
-                "exposure", f"{str(listener.get('proto', '')).upper()} "
-                            f"{listener.get('ip')}:{listener.get('port')}",
-                f"{listener.get('note')} REACHABLE FROM ANY INTERFACE",
-                process=str(listener.get("process") or ""),
-                detail={"pid": listener.get("pid"), "proto": listener.get("proto")})
+        self._on_findings(self.engine.feed_listeners_opened(sensitive))
 
     def _on_listeners_closed(self, closed: List[dict]):
         for listener in filter(is_notable_listener, closed):
@@ -553,39 +541,27 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_history_toggled(self, on: bool):
         self.cfg.set("history/enabled", bool(on))
         if not on:
-            self._flush_findings()
+            self.engine.detach_store()
             self.writer.drain()
             self.store.close()
-            self.conns.set_baseline(None)
-            self.conns.set_process_baseline(None)
-            self.conns.set_parentage_baseline(None)
-            self.uploads = UploadMonitor()
+            self.conns.rejudge_all()
             self.dash.set_status("HISTORY", "OFF")
             self.history.set_store(self.store)
             self.map.set_store(self.store)
             self.dash.set_event("[*] history recording DISABLED")
             return
-        if not self.store.open():
+        if not self.engine.attach_store(self.store, self.sink):
             self.dash.set_event(f"[!] history unavailable: {self.store.error}")
             self.dash.set_history_enabled(False)
             return
         self.dash.set_status("HISTORY", "ON")
         self.history.set_store(self.store)
         self.map.set_store(self.store)
-        self.conns.set_baseline(self.store.baseline)
-        profiles = ProcessBaseline(self.store.process_profiles())
-        self.conns.set_process_baseline(profiles)
-        parentage = ParentageBaseline(self.store.parent_profiles())
-        self.conns.set_parentage_baseline(parentage)
-        self.uploads = UploadMonitor(self.store.upload_profiles())
-        # Earlier sessions' findings join this one's; everything is written
-        # back so findings raised before the toggle are kept too.
-        self.findings.merge(self.store.load_findings())
-        self.findings.mark_all_dirty()
-        self._flush_findings()
+        # What is already on screen is judged against what history knows.
+        self.conns.rejudge_all()
         self._findings_changed()
         contacts, samples = self.store.counts()
-        learned = sum(1 for name in profiles.profiles if profiles.knows(name))
+        learned = self.engine.learned_processes()
         self.dash.set_event(
             f"[*] history ENABLED → {self.store.path} "
             f"({contacts} contacts, {samples} samples, {len(self.store.baseline)} known hosts)")
@@ -732,6 +708,7 @@ class MainWindow(QtWidgets.QMainWindow):
             pass
         if not self._frozen:
             self.stats.set_rollups(self.conns.points())
+        self._on_dns_queries()
         if self.findings.expire_snoozes():
             self._findings_changed()
         self._flush_findings()
@@ -780,17 +757,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self._sample_n = 0
         self._sample_flushed = now
 
-    @staticmethod
-    def _deltas(totals, seen):
-        """Since-startup totals -> increments since the last call."""
-        deltas = {}
-        for key, (rx, tx) in (totals or {}).items():
-            prev_rx, prev_tx = seen.get(key, (0, 0))
-            d_rx, d_tx = max(0, int(rx) - prev_rx), max(0, int(tx) - prev_tx)
-            if d_rx or d_tx:
-                deltas[key] = (d_rx, d_tx)
-        return deltas, {k: (int(rx), int(tx)) for k, (rx, tx) in (totals or {}).items()}
-
     def _on_dns_state(self, state: str):
         self.dash.set_status("DNS NAMES", "resolved" if state == "live" else "OFF")
         if state == "live":
@@ -801,39 +767,27 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_proc_io(self, totals: Dict[str, Tuple[int, int]]):
         """Per-program hourly uploads: recorded for the baseline, and judged
         against it. Reported, not alarmed: a backup job is a big upload too."""
-        deltas, self._proc_bytes_seen = self._deltas(totals, self._proc_bytes_seen)
-        if not deltas or not self.store.enabled:
-            return
-        now = time.time()
-        self.writer.submit("record_process_bytes", deltas, now)
-        for finding in self.uploads.feed(deltas, now):
-            if self.conns.rules.allowed({"process": finding["process"]}):
-                continue
+        found = self.engine.feed_proc_io(totals)
+        for finding in found:
             self.dash.set_event(f"[~] {finding['label']}")
-            self._record_finding("upload", finding["process"], finding["label"],
-                                 process=finding["process"],
-                                 detail={"sent": finding["sent"], "usual": finding["usual"]})
+        self._on_findings(found)
 
-    def _on_peer_io(self, totals: Dict[str, Tuple[int, int]]):
-        """Turn the scanner's since-startup byte totals into increments for
-        the history database, so a restart neither loses nor double-counts."""
-        deltas = {}
-        for key, (rx, tx) in (totals or {}).items():
-            prev_rx, prev_tx = self._peer_bytes_seen.get(key, (0, 0))
-            d_rx, d_tx = max(0, int(rx) - prev_rx), max(0, int(tx) - prev_tx)
-            if d_rx or d_tx:
-                deltas[key] = (d_rx, d_tx)
-        self._peer_bytes_seen = {k: (int(rx), int(tx)) for k, (rx, tx) in (totals or {}).items()}
-        if deltas and self.store.enabled:
-            self.writer.submit("record_bytes", deltas)
+    def _on_dns_queries(self):
+        """Resolver traffic since the last tick, through the DNS signals."""
+        found = self.engine.feed_dns(self.dns.drain_queries())
+        for finding in found:
+            if finding["announce"]:
+                examples = ", ".join(finding["detail"].get("examples") or [])
+                self.dash.set_event(f"[~] {finding['label']}"
+                                    + (f" (e.g. {examples})" if examples else ""))
+        self._on_findings(found)
 
     def _on_lifecycles(self, rows: list):
-        if self.store.enabled:
-            self.writer.submit("record_lifecycles", rows)
+        self.engine.record_lifecycles(rows)
 
     def _on_points(self, points: list):
-        if self.store.enabled:
-            self.writer.submit("record_contacts", points)
+        """Every scan is judged and recorded, frozen or not; a frozen view
+        only stops the table and map from moving."""
         if self._frozen:
             self.conns.observe_only(points)
             return

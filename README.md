@@ -42,9 +42,13 @@ real peer.</sub>
 ---
 ## Features
 
-Current release: **0.21.0** — compact layout for small screens such as the uConsole (1280x720); 0.20.0 added the FINDINGS tab (everything the detectors raised, kept until
-reviewed) and hermetic release builds: `make all` produces the Linux executable, the `.deb` and
-a Windows installer from pinned docker images.
+Current release: **0.22.0** — one detection engine shared by the window and the headless
+modes (`--watch --history` now learns and records like the GUI), DNS signals (tunnel-like
+names, NXDOMAIN bursts, a per-program domain baseline; history schema v6), and a package
+layout split into `util`, `core/sensors` and `core/detect`. 0.21.0 added a compact layout
+for small screens such as the uConsole (1280x720); 0.20.0 added the FINDINGS tab and
+hermetic release builds: `make all` produces the Linux executable, the `.deb` and a
+Windows installer from pinned docker images.
 
 - Old‑school **BLACK ICE / cyberpunk** interface  :) 
 - Live RX/TX bandwidth (per interface or total)  
@@ -126,6 +130,13 @@ a Windows installer from pinned docker images.
   query monitor and shows the name the program asked for (`updates.example.com`) in the
   Host column instead of the CDN's PTR record, which moves to the tooltip. `host` rules
   match either name. Unprivileged, resolved refuses the monitor and the app says so
+- **DNS signals** — with resolver names available (root), every query is also checked
+  for two shapes that need no history: **tunnel-like names** (20+ distinct long,
+  random-looking subdomains under one domain in 10 minutes — data encoded into DNS) and
+  **NXDOMAIN bursts** (lookups failing for 25+ *different* domains in 5 minutes — a domain
+  generation algorithm hunting for its server). With history on, each program also learns
+  which domains it looks up and a new one is flagged `⚠DOMAIN x NEW FOR <proc>`. See
+  [DNS signals](#dns-signals)
 - **Connection lifecycles** — tracks individual local/remote socket pairs through
   first observation, continued activity, and disappearance. Newly observed lifetimes
   feed beacon detection; persistent sockets and the startup snapshot do not.
@@ -163,7 +174,7 @@ a Windows installer from pinned docker images.
 - **▭ TRAY** — keep watching when the window is closed; the icon grows a red pip
   while anything is flagged. A sentinel that stops when you close it is not a sentinel
 - **⏸ FREEZE** — hold the tables, graphs and map still so you can actually read them.
-  Scanning, recording and the event log carry on underneath
+  Scanning, recording, the detectors, findings and the event log carry on underneath
 - **SCAN interval** — 1s to 30s. Every scan walks `/proc`, so a longer interval is
   cheaper on a busy host or a battery
 - **Click any STATS rollup** to filter the contact table to that process, network or
@@ -171,7 +182,9 @@ a Windows installer from pinned docker images.
 - **Right-click a contact → Copy firewall rule** — `nftables`, `iptables` or `ufw`, with
   the address family and flag order already right. Copied as text; nothing is applied
 - **▣ SAVE CONFIG** toggle — optional, off by default: remembers window geometry, open tab and layout between runs
-- **Headless mode** — `--headless` scans and exports without a GUI; `--selftest` checks itself
+- **Headless mode** — `--headless` scans and exports without a GUI, running the same
+  detectors as the window; `--history` records and judges against the history database,
+  findings included; `--selftest` checks itself
 - Offline GeoIP support (MaxMind GeoLite2)  
 - No packet sniffing by default (psutil‑based, safe mode)
 ---
@@ -191,7 +204,8 @@ Optional:
 
 On Windows the scanner, contacts, listeners, map, history and findings work; what reads
 Linux-only interfaces is unavailable and says so: per-process byte counts (`ss`), close
-events (`ss -E`), domain names (systemd-resolved) and binary integrity flags (`/proc/<pid>/exe`).
+events (`ss -E`), domain names and the DNS signals built on them (systemd-resolved) and
+binary integrity flags (`/proc/<pid>/exe`).
 
 ---
 
@@ -243,6 +257,30 @@ parsed/read (including a missing explicit `--watchlist` file). No success record
 or export is written for a failed scan. An absent default watchlist is allowed.
 The GUI retains its last valid socket snapshot on scan failure and logs the error.
 
+### Detectors in headless runs
+
+Headless runs and the window share one detection engine (`blackice/core/engine.py`), so
+a contact is judged identically whoever is watching. Without history that is the
+watchlist, exposure, binary integrity, parentage shapes, beacons, socket health and DNS
+signals; with `--history` it adds NEW addresses, per-program habits (*NEW FOR*, *NEW
+BINARY*, *DOMAIN … NEW FOR*), new parents and upload signals,
+and records contacts, lifetimes and bytes to the same database the window reads.
+Findings are kept there with their review state, so a finding acknowledged in the
+FINDINGS tab stays acknowledged for the next headless run, and one raised at 03:00 by a
+`--watch` service is waiting in the tab in the morning.
+
+```bash
+# a sentinel that learns: run until stopped, record, report
+sudo blackice_traffic --watch --history --notify --duration 0
+```
+
+`--watch` prints each detector finding once per run as a `[~]` line (`BEACON`,
+`BEHAVIOUR`, `BINARY`, `PARENTAGE`, `UPLOAD`, `HEALTH`, `DNS`); `--json` records carry the
+findings first raised in that pass under `findings`, and each contact carries its
+verdicts (`new`, `watch`, `allow`, `anomaly`, `beacon`). The summary counts open findings.
+History run as root lives in root's home (`/root/.local/share/blackice/history.db`); point
+`--history-db` at your own database to share it with the window.
+
 `--watch` exit codes: `0` nothing flagged, `2` error, `3` watchlist hit, `4` a sensitive
 port became reachable from any interface. Executable integrity findings (`[~] INTEGRITY`)
 and shells under network services (`[~] PARENTAGE`) are printed, and sent with `--notify`,
@@ -257,9 +295,11 @@ that just opened to the world is news about this machine, not about a list.
 | `--export PATH` | write contacts to PATH — `.json` for JSON, anything else CSV |
 | `--json` | stream one NDJSON record per scan to stdout (implies `--headless`) |
 | `--watch` | implies `--headless`; exit 3 on a watchlist hit, 4 on a newly world-reachable sensitive port. With no positive `--duration`, runs until interrupted |
-| `--notify` | desktop notification (`notify-send`) for anything `--watch` flags |
+| `--notify` | desktop notification (`notify-send`) for anything `--watch` flags, and for detector findings at warning level (integrity, *NEW BINARY*, *SHELL UNDER*, tunnel-like DNS) |
 | `--resolve` | reverse‑DNS every contact (slower) |
 | `--watchlist PATH` | use a different rules file |
+| `--history` | record to the history database and judge against it, as the window's ▤ HISTORY does (headless modes only) |
+| `--history-db PATH` | use a different history database; implies `--history` |
 | `--selftest` | run internal checks and exit non‑zero on failure |
 | `--version` | print the version and exit |
 
@@ -270,6 +310,7 @@ that just opened to the world is news about this machine, not about a list.
 | `NEW` | address never seen in an earlier session |
 | `⚑LABEL` | matched one of your watchlist rules |
 | `⚠AS… NEW FOR <proc>` | outside this program's learned habits |
+| `⚠DOMAIN <domain> NEW FOR <proc>` | a domain this program never looked up before (needs history and resolver names) |
 | `⚠<path> NEW BINARY FOR <proc>` | a known program name running from a binary it never used before |
 | `✗EXE IN MEMORY (memfd)` / `✗EXE DELETED` / `✗EXE IN /tmp` | where the owning process runs from is suspicious |
 | `⚠SHELL UNDER nginx` | a shell sits between a network service and this socket's owner |
@@ -324,8 +365,9 @@ right‑click a contact to append a rule for it.
 
 Any rule kind can be turned around by starting the line with `allow`. Whatever an allow
 rule matches is treated as known and fine: watchlist hits are dropped, the behavioural
-baseline's *new network / new country* observations and beacon reports are silenced,
-and `--watch` does not exit 3 for it. The row shows `✓LABEL` so it is always visible
+baseline's *new network / country / domain* observations, beacon reports and upload
+signals are silenced, and `--watch` does not exit 3 for it. `allow host example.net`
+also silences DNS signals (tunnel-like names) under that domain. The row shows `✓LABEL` so it is always visible
 *why* nothing is flagged, `--json` records list it under `allowed`, and exports carry
 the `✓` label in their flags column. The beacon detector keeps measuring underneath,
 so deleting the allow rule brings its report straight back.
@@ -354,8 +396,8 @@ size) without splitting into new rows.
 | severity | kinds |
 | --- | --- |
 | `ALERT` | watchlist hits, a sensitive port newly reachable from any interface |
-| `WARN` | binary integrity (`memfd`, deleted, `/tmp`), *NEW BINARY*, *SHELL UNDER* |
-| `INFO` | new network / country / parent for a program, beacons, uploads, socket health |
+| `WARN` | binary integrity (`memfd`, deleted, `/tmp`), *NEW BINARY*, *SHELL UNDER*, tunnel-like DNS names |
+| `INFO` | new network / country / domain / parent for a program, beacons, uploads, socket health, NXDOMAIN bursts |
 
 Each finding is **open** until reviewed:
 
@@ -373,15 +415,40 @@ finding with its full detail. The tab badge (`FINDINGS · 3`) and the tray pip c
 alerts and warnings; acknowledging them puts the pip out, which it previously never did.
 
 Findings exist for the session without HISTORY. With HISTORY on they are written to the
-history database (schema v5, table `findings`) along with their review state, earlier
+history database (table `findings`) along with their review state, earlier
 sessions' findings are merged back in, they age out with the 30-day retention, and
-**⌫ FORGET ALL** deletes them too. Findings from the contact table are raised when a
-contact is judged, so while the view is frozen they arrive on the first sighting after it.
+**⌫ FORGET ALL** deletes them too. Every scan is judged, frozen view or not: FREEZE holds
+the table and map still, while findings keep arriving and the badge keeps counting.
+
+## DNS signals
+
+Resolver traffic says things the socket table cannot: what was *asked*, including what
+never led to a connection. With systemd-resolved's monitor available (root), every query
+goes through three checks:
+
+| finding | shape | needs |
+| --- | --- | --- |
+| `DNS TUNNEL-LIKE n high-entropy names under example.net in 10m` | 20+ distinct subdomains under one registrable domain within 10 minutes, each with a label near the 63-byte limit or 24+ characters of high-entropy (base32/base64/hex-like) text | nothing |
+| `DNS NXDOMAIN BURST n unknown domains in 5m` | lookups failing with NXDOMAIN for 25+ *different* registrable domains within 5 minutes | nothing |
+| `DOMAIN example.net NEW FOR curl` | a program looking up a domain it never used, once it has 20+ recorded lookups | HISTORY |
+
+They are measurements, like a beacon's period. CDNs and telemetry mint opaque hostnames,
+so one odd name never counts — only a pile of distinct ones under the same domain does.
+A typo or a search domain appended to a short name fails under one domain and is not a
+burst. Single-label names and `.local`, `.lan`, `.home.arpa`, `.internal` and reverse
+(`.arpa`) lookups are skipped; long all-digit names (DNSBL lookups) are not "random".
+
+The resolver does not say which program asked, so tunnel and NXDOMAIN findings are about
+the machine, not a process; `allow host example.net` silences a domain you know, and the
+FINDINGS tab offers it on right-click. The per-program domain baseline is recorded in
+schema v6 (`process_domains`) from the names contacts were looked up as, and like every
+habit it ages out with the 30-day retention and is emptied by **⌫ FORGET ALL**.
 
 ## History
 
 **▤ HISTORY** is off by default and nothing is written until you turn it on. With it on,
-contacts and a once‑a‑minute bandwidth sample are recorded to:
+contacts and a once‑a‑minute bandwidth sample are recorded to (headless `--history` runs
+record the same contacts, lifetimes, bytes and findings, but no bandwidth samples):
 
 ```
 ~/.local/share/blackice/history.db
@@ -609,11 +676,20 @@ Docker is not required to develop.
 ```
 blackice_traffic.py   launcher (and a compatibility module re-exporting every name)
 blackice/
-  core/   scanner, close events (ss -E), DNS names, history store, detectors, rules,
-          findings, process tree, timeline — no Qt
-  ui/     PyQt6 tabs (incl. FINDINGS), painted widgets, background threads
-          (scanner, resolver, store writer)
-  cli/    --headless / --json / --watch / --selftest and main()
+  util/       generic helpers: fmt (sizes, times, CSV-safe text), net (address, port
+              and interface classification), runtime (resource paths, subprocesses)
+  core/       no Qt
+    sensors/  what reads the OS: scanner, close events (ss -E), resolver monitor,
+              per-socket bytes (ss), process tree, lifecycles, GeoIP, reverse DNS
+    detect/   one module per signal: beacon, integrity, baseline, parentage,
+              uploads, health, dns — plain dicts in, labels out
+    engine.py the DetectionEngine: rules + baselines + detectors + findings,
+              shared by the window and the headless modes
+    rules.py, findings.py, store.py (history, schema migrations), listeners.py,
+    model.py, aggregate.py, timeline.py, bandwidth.py, rollup.py
+  ui/         PyQt6 tabs (incl. FINDINGS), painted widgets, background threads
+              (scanner, resolver, store writer); views over the engine's verdicts
+  cli/        --headless / --json / --watch / --selftest and main()
 tests/    unit suite (unittest, offscreen Qt); e2e/ hermetic docker suite;
           mmdb_writer.py writes synthetic GeoLite2 databases for the GeoIP tests
 packaging/  release builds: pinned images (images.env), dependency locks (lock/),
@@ -621,7 +697,9 @@ packaging/  release builds: pinned images (images.env), dependency locks (lock/)
 build_linux_bin.sh, build_deb.sh, build_win.cmd   local (non-docker) builds
 ```
 
-`core` and `cli` never import PyQt6, so `--headless`, `--watch` and `--selftest` run on a
+Data flows one way: `sensors` produce records, the engine runs `detect` over them and
+keeps findings, `store` persists, and `ui`/`cli` present. `util`, `core` and `cli` never
+import PyQt6, so `--headless`, `--watch` and `--selftest` run on a
 machine with no display and no Qt installed; the GUI is imported only when it starts.
 
 ## What it does not do
@@ -644,7 +722,8 @@ is unattributed.
 Domain names come from systemd-resolved's monitor socket, which is root-only on stock
 systemd; the parser follows the systemd 255 varlink schema and is tested against
 fixtures of it, not against a live monitor. Other resolvers (a local dnsmasq, DoH in the
-browser) bypass resolved and are not seen.
+browser) bypass resolved and are not seen — and neither are their queries by the DNS
+signals, so a tunnel over DoH or a hard-coded resolver is invisible to them.
 
 Parentage needs the process table: unprivileged, other users' processes have no
 visible parents and are not judged. Programs that legitimately run shells under a

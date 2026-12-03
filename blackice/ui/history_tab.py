@@ -9,7 +9,8 @@ from PyQt6.QtCore import Qt
 from blackice.core.rules import RuleSet
 from blackice.core.store import SessionStore
 from blackice.core.timeline import WINDOWS, build_lanes
-from blackice.core.util import _stamp, csv_safe, human_bytes, human_duration, ip_sort_key, is_privateish, port_service
+from blackice.util.fmt import _stamp, csv_safe, human_bytes, human_duration
+from blackice.util.net import ip_sort_key, is_privateish, port_service
 from blackice.ui.contacts_tab import ContactSortProxy
 from blackice.ui.theme import BG, HackerFont, PHOSPHOR, PHOSPHOR_DIM, _hacker_button
 from blackice.ui.timeline_widget import TimelineWidget

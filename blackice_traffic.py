@@ -3,7 +3,8 @@
 
 The code lives in the `blackice` package:
 
-    blackice/core  scanner, history store, detectors, rules (no Qt)
+    blackice/util  formatting, address classification, resource paths
+    blackice/core  sensors, detectors, engine, rules, findings, history (no Qt)
     blackice/ui    PyQt6 tabs, widgets and background threads
     blackice/cli   --headless / --watch / --json / --selftest and main()
 
@@ -29,8 +30,11 @@ for _stream in ("stdout", "stderr"):
         _target = os.environ.get("BLACKICE_OUTPUT") or os.devnull
         setattr(sys, _stream, open(_target, "a", encoding="utf-8", errors="replace"))
 
-_CORE = ("util", "geo", "model", "lifecycle", "rules", "rdns", "proctraffic",
-         "detect", "store", "scanner", "aggregate", "proctree", "timeline")
+_UTIL = ("fmt", "net", "runtime")
+_CORE = ("model", "listeners", "bandwidth", "rollup", "rules", "detect",
+         "store", "aggregate", "timeline",
+         "sensors.geo", "sensors.lifecycle", "sensors.rdns", "sensors.proctraffic",
+         "sensors.sockevents", "sensors.dnswatch", "sensors.scanner", "sensors.proctree")
 _UI = ("theme", "config", "workers", "widgets", "dashboard", "listeners_tab",
        "map_tab", "contacts_tab", "stats_tab", "timeline_widget", "history_tab",
        "proctree_tab", "mainwindow")
@@ -46,6 +50,8 @@ def _export(module_name: str):
 
 if __name__ != "__main__":
     _export("blackice")
+    for _name in _UTIL:
+        _export(f"blackice.util.{_name}")
     for _name in _CORE:
         _export(f"blackice.core.{_name}")
     # The GUI half needs PyQt6; without it this still imports for headless use.

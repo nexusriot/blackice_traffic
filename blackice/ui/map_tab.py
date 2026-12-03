@@ -11,9 +11,10 @@ from PyQt6 import QtCore, QtGui, QtWidgets
 from PyQt6.QtCore import Qt
 
 from blackice import APP_NAME, APP_VERSION
-from blackice.core.geo import WorldOutline, resolve_my_location
+from blackice.core.sensors.geo import WorldOutline, resolve_my_location
 from blackice.core.timeline import WINDOWS, density, has_coordinates, replay_frame
-from blackice.core.util import clamp, resource_path
+from blackice.util.fmt import clamp
+from blackice.util.runtime import resource_path
 from blackice.ui.theme import AMBER, BG, GRID, HackerFont, PHOSPHOR, PHOSPHOR_DIM, _hacker_button
 
 

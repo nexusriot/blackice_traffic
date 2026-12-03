@@ -3,7 +3,7 @@
 APP_NAME = "BLACK ICE"
 
 
-APP_VERSION = "0.21.0"
+APP_VERSION = "0.22.0"
 
 
 APP_BUILD = "alpha"

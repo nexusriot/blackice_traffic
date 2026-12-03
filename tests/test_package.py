@@ -18,10 +18,11 @@ sys.path.insert(0, ROOT)
 
 from PyQt6 import QtCore, QtWidgets  # noqa: E402
 
-from blackice.core import geo, timeline  # noqa: E402
-from blackice.core.proctree import UNATTRIBUTED_NAME, ancestry, build_process_tree, walk  # noqa: E402
+from blackice.core import timeline
+from blackice.core.sensors import geo  # noqa: E402
+from blackice.core.sensors.proctree import UNATTRIBUTED_NAME, ancestry, build_process_tree, walk  # noqa: E402
 from blackice.core.rules import Blocklist, RuleSet, _BLOCKLIST_CACHE  # noqa: E402
-from blackice.core.scanner import SocketScanner  # noqa: E402
+from blackice.core.sensors.scanner import SocketScanner  # noqa: E402
 from blackice.core.store import SessionStore  # noqa: E402
 from blackice.ui.history_tab import HistoryTab  # noqa: E402
 from blackice.ui.map_tab import MapTab  # noqa: E402
@@ -55,8 +56,8 @@ class TestCoreHasNoQt(unittest.TestCase):
             "        if name.split('.')[0] == 'PyQt6': raise ImportError('blocked')\n"
             "sys.meta_path.insert(0, Block())\n"
             f"sys.path.insert(0, {ROOT!r})\n"
-            "import blackice.core.scanner, blackice.core.store, blackice.core.rules\n"
-            "import blackice.core.proctree, blackice.core.timeline, blackice.core.aggregate\n"
+            "import blackice.core.sensors.scanner, blackice.core.store, blackice.core.rules\n"
+            "import blackice.core.sensors.proctree, blackice.core.timeline, blackice.core.aggregate\n"
             "import blackice.cli.headless, blackice.cli.selftest, blackice.cli.main\n"
             "assert not any(m.startswith('PyQt6') for m in sys.modules)\n"
             "print('ok')\n")

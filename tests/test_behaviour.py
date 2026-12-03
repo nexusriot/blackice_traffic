@@ -24,10 +24,10 @@ from blackice.core import detect  # noqa: E402
 from blackice.core.aggregate import ContactAggregator  # noqa: E402
 from blackice.core.detect import (ParentageBaseline, UploadMonitor, shell_under_service,  # noqa: E402
                                   upload_to_new_destination)
-from blackice.core.dnswatch import DnsMonitor, DomainCache, parse_monitor_line  # noqa: E402
+from blackice.core.sensors.dnswatch import DnsMonitor, DomainCache, parse_monitor_line  # noqa: E402
 from blackice.core.rules import RuleSet  # noqa: E402
-from blackice.core.scanner import SocketScanner  # noqa: E402
-from blackice.core.sockevents import SocketEventMonitor, parse_event_line  # noqa: E402
+from blackice.core.sensors.scanner import SocketScanner  # noqa: E402
+from blackice.core.sensors.sockevents import SocketEventMonitor, parse_event_line  # noqa: E402
 from blackice.core.store import SessionStore  # noqa: E402
 from blackice.ui.contacts_tab import ConnectionsTab  # noqa: E402
 from blackice.ui.proctree_tab import ProcessTreeTab  # noqa: E402
@@ -298,7 +298,7 @@ class TestMainWindowUploads(TempDir):
         w = self.window(store)
         w.dash.history_btn.setChecked(True)
         self.assertTrue(store.enabled)
-        w.uploads = UploadMonitor({"rsync": [1_000_000] * 24, "sync": [1_000_000] * 24})
+        w.engine.uploads = UploadMonitor({"rsync": [1_000_000] * 24, "sync": [1_000_000] * 24})
         w._on_proc_io({"rsync": (0, 30 * MB), "sync": (0, 30 * MB)})
         w.writer.drain()
         log = w.dash.log.toPlainText()
@@ -306,7 +306,7 @@ class TestMainWindowUploads(TempDir):
         self.assertIn("UPLOAD 30.0 MB/h FROM sync", log)
         self.assertEqual(sum(store.upload_profiles(before=10 ** 10)["rsync"]), 30 * MB)
         w.conns.rules = RuleSet.parse("allow process sync\n")
-        w.uploads = UploadMonitor({"sync": [1_000_000] * 24})
+        w.engine.uploads = UploadMonitor({"sync": [1_000_000] * 24})
         w._on_proc_io({"sync": (0, 60 * MB)})
         self.assertEqual(w.dash.log.toPlainText().count("FROM sync"), 1)
         w.dash.history_btn.setChecked(False)
@@ -506,7 +506,7 @@ class TestDnsMonitorEdges(unittest.TestCase):
     fake = TestDnsNames.fake
 
     def test_odd_records_are_ignored(self):
-        from blackice.core.dnswatch import parse_monitor_record
+        from blackice.core.sensors.dnswatch import parse_monitor_record
         as_text = {"question": [{"type": 1, "name": "a.example"}],
                    "answer": [{"rr": {"key": {"type": 1}, "address": "::ffff:10.1.2.3"}}]}
         self.assertEqual(parse_monitor_record(as_text), [("10.1.2.3", "a.example")])

@@ -8,8 +8,8 @@ from typing import Dict, List, Optional, Tuple
 from PyQt6 import QtCore, QtGui, QtWidgets
 from PyQt6.QtCore import Qt
 
-from blackice.core.proctraffic import ProcTrafficSampler
-from blackice.core.util import clamp, human_bps
+from blackice.core.sensors.proctraffic import ProcTrafficSampler
+from blackice.util.fmt import clamp, human_bps
 from blackice.ui.theme import AMBER, BG, FX_LEVELS, GRID, HackerFont, PHOSPHOR, PHOSPHOR_DIM, RED, _FX_GAIN, state_color
 
 

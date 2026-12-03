@@ -6,6 +6,9 @@ user wants to know is what the program *asked for*. systemd-resolved can
 stream every answer it gives (`resolvectl monitor`); remembering
 address → queried name lets a contact show the domain that led to it.
 
+Every query is also queued (drain_queries()) for the DNS signal detectors in
+core/detect/dns.py — tunnel-like names and NXDOMAIN bursts — answered or not.
+
 The monitor socket is root-only on stock systemd, so this works when the app
 runs as root (or under a polkit/socket arrangement that grants access) and
 says so plainly otherwise. Nothing is captured off the wire.
@@ -18,7 +21,8 @@ import threading
 import time
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
-from blackice.core.util import line_buffered, normalize_ip
+from blackice.util.net import normalize_ip
+from blackice.util.runtime import line_buffered
 
 COMMAND = ("resolvectl", "monitor", "--json=short")
 
@@ -75,14 +79,37 @@ def parse_monitor_record(record: dict) -> List[Tuple[str, str]]:
     return out
 
 
-def parse_monitor_line(line: str) -> List[Tuple[str, str]]:
+def parse_monitor_query(record: dict) -> Optional[Tuple[str, int]]:
+    """(queried name, rcode) from one resolved monitor message, for the DNS
+    signal detectors — every query, answered or failed. None for messages
+    that are not query results (the initial `{"ready":true}`)."""
+    if not isinstance(record, dict) or "rcode" not in record and "state" not in record:
+        return None
+    questions = record.get("question") or record.get("collectedQuestions") or []
+    for q in questions:
+        if isinstance(q, dict) and q.get("name"):
+            try:
+                rcode = int(record.get("rcode") or 0)
+            except (TypeError, ValueError):
+                rcode = 0
+            return str(q["name"]).rstrip("."), rcode
+    return None
+
+
+def _decode(line: str) -> Optional[dict]:
     line = (line or "").strip()
     if not line.startswith("{"):
-        return []
+        return None
     try:
-        return parse_monitor_record(json.loads(line))
+        record = json.loads(line)
     except ValueError:
-        return []
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def parse_monitor_line(line: str) -> List[Tuple[str, str]]:
+    record = _decode(line)
+    return parse_monitor_record(record) if record is not None else []
 
 
 
@@ -135,12 +162,25 @@ class DnsMonitor(threading.Thread):
         self.on_state = on_state
         self.state = "starting"
         self.answers = 0
+        #: (name, rcode, ts) for every query seen, for drain_queries(); a
+        #: bounded deque, so a consumer that stops draining costs nothing
+        self._queries: "collections.deque" = collections.deque(maxlen=20000)
         self._proc: Optional[subprocess.Popen] = None
         self._stopping = False
 
     @staticmethod
     def available(command: Iterable[str] = COMMAND) -> bool:
         return bool(shutil.which(list(command)[0]))
+
+    def drain_queries(self) -> List[Tuple[str, int, float]]:
+        """Every query seen since the last call, oldest first. Safe from any
+        thread: deque appends and pops are atomic."""
+        out = []
+        while True:
+            try:
+                out.append(self._queries.popleft())
+            except IndexError:
+                return out
 
     def _set_state(self, text: str):
         self.state = text
@@ -162,7 +202,11 @@ class DnsMonitor(threading.Thread):
             for line in self._proc.stdout:
                 if self._stopping:
                     break
-                pairs = parse_monitor_line(line)
+                record = _decode(line)
+                pairs = parse_monitor_record(record) if record is not None else []
+                query = parse_monitor_query(record) if record is not None else None
+                if query is not None:
+                    self._queries.append((query[0], query[1], time.time()))
                 if not live and line.strip():
                     live = True
                     self._set_state("live")

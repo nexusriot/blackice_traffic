@@ -6,7 +6,7 @@ import subprocess
 from typing import Dict, List, Optional, Tuple
 
 
-from blackice.core.util import normalize_ip
+from blackice.util.net import normalize_ip
 
 
 _SS_BYTES_RECV = re.compile(r"\bbytes_received:(\d+)")

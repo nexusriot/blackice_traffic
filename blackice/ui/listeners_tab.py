@@ -5,7 +5,9 @@ from typing import Dict, List, Optional
 from PyQt6 import QtCore, QtGui, QtWidgets
 from PyQt6.QtCore import Qt
 
-from blackice.core.util import EXPOSURE_LAN, EXPOSURE_UNKNOWN, EXPOSURE_WORLD, csv_safe, describe_listener, ip_sort_key, listener_diff, listener_key, port_service
+from blackice.core.listeners import EXPOSURE_LAN, EXPOSURE_UNKNOWN, EXPOSURE_WORLD, describe_listener, listener_diff, listener_key
+from blackice.util.fmt import csv_safe
+from blackice.util.net import ip_sort_key, port_service
 from blackice.ui.contacts_tab import ContactSortProxy
 from blackice.ui.theme import AMBER, BG, HackerFont, PHOSPHOR, PHOSPHOR_DIM, RED, _hacker_button
 
